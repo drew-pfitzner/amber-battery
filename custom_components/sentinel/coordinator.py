@@ -79,6 +79,7 @@ from .const import (
     GRID_ACTIVE_POWER_2,
     GRID_CONNECTION_1,
     GRID_CONNECTION_2,
+    GRID_ON_STATES,
     AMBER_FEED_IN_PRICE,
     MODE_MAXIMUM_SELF_CONSUMPTION,
     MODE_COMMAND_CHARGING_PV_FIRST,
@@ -1461,7 +1462,7 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
             return False
         if state_1.state in ("unknown", "unavailable") or state_2.state in ("unknown", "unavailable"):
             return False
-        return state_1.state == "On Grid" and state_2.state == "On Grid"
+        return state_1.state in GRID_ON_STATES and state_2.state in GRID_ON_STATES
 
     def _get_combined_pv_kw(self) -> float | None:
         """Read combined PV production from both Sigen plants (kW)."""

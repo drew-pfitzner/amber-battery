@@ -255,6 +255,11 @@ AMBER_FEED_IN_PRICE = "sensor.hill_end_feed_in_price"
 # Grid connection status sensors (not configurable — known Sigen entity IDs)
 GRID_CONNECTION_1 = "sensor.sigen_plant_grid_connection_status"
 GRID_CONNECTION_2 = "sensor.sigen_plant_2_grid_connection_status"
+# Values meaning "on grid". The Sigen integration reported "On Grid" until
+# ~2026-12-05, then switched to the enum key "on_grid" (the UI still shows
+# "On Grid"). An exact match on the old string silently disabled REBALANCE
+# and OUTAGE_PREP's grid check for days, so accept both.
+GRID_ON_STATES = frozenset({"On Grid", "on_grid"})
 
 # Battery mode names (as they appear in sigen_plant remote_ems_control_mode select)
 MODE_MAXIMUM_SELF_CONSUMPTION = "Maximum Self Consumption"
