@@ -184,6 +184,19 @@ GRID_CHARGE work in the phase logs below.
   `__pycache__`, restart HA. Removed old entities orphan (unavailable) until
   deleted. Learner runs on seeds ~1–2 weeks before it fully self-tunes.
 
+### Grid-status fix — 2026-12-08 (DEPLOYED, branch `fix/grid-status-on-grid`)
+REBALANCE had been silently dead since ~2026-12-05: the Sigen integration
+changed `sensor.sigen_plant*_grid_connection_status` from `On Grid` to the enum
+key `on_grid` (UI label unchanged), and `_is_grid_connected()` compared against
+the exact old string, so it always returned False. Found with the packs at
+22.8 / 53.0 %. Now matches `GRID_ON_STATES` (`On Grid`, `on_grid`).
+- [x] Live files verified identical to `master` first; copied `const.py` +
+  `coordinator.py` over Samba, pycache cleared, HA restarted 05:47.
+- [x] REBALANCE engaged at 05:48:30: Plant 1 charging +4.1 kW, Plant 2
+  discharging 6.5 kW, per-plant grid +5.3 / −5.0 kW (net ≈ 0.3 kW).
+- **Lesson:** any Sentinel check on a Sigen *enum* sensor must match the raw
+  state, not the UI label. This was the only such string comparison.
+
 ### SPIKE_MISSION — 2026-10-12 (DEPLOYED)
 Manual price-spike export is flown by an HA automation from the `/spike-control`
 dashboard (levers: sell-down floor = mean SOC, total rate, rebalance %, min feed-in,
