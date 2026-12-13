@@ -31,6 +31,8 @@ MAX_DAYS = 14  # trailing window length for the rolling average
 
 # Learning windows (local hour bands). Fixed clock bands keep the learned
 # magnitudes stable day to day; the trailing average captures the seasonal drift.
+SLOTS_PER_DAY = 48  # half-hour load profile, for the forecast planner
+
 MORNING_BAND = (6, 9)    # morning peak
 DAYTIME_BAND = (9, 16)   # solar hours
 EVENING_BAND = (16, 22)  # evening peak
@@ -41,6 +43,11 @@ MAX_GAP_SECONDS = 300
 # Persist at least this often (plus on every day rollover) so a mid-day restart
 # loses at most this much of the current day's partial accumulation.
 SAVE_INTERVAL_SECONDS = 600
+
+
+def _slot_of(when: datetime) -> int:
+    """Half-hour index (0–47) of a local time."""
+    return when.hour * 2 + (1 if when.minute >= 30 else 0)
 
 
 def _band_of(hour: int) -> str | None:
@@ -66,6 +73,9 @@ class LoadLearner:
         self._partial: dict[str, float] = {
             "morning": 0.0, "daytime": 0.0, "evening": 0.0,
         }
+        # Half-hour profile: one 48-value day per entry, plus today's partial.
+        self._slot_history: list[list[float]] = []
+        self._slot_partial: list[float] = [0.0] * SLOTS_PER_DAY
         self._current_day: str | None = None
         self._last_ts: datetime | None = None
         self._last_save_ts: datetime | None = None
@@ -91,6 +101,14 @@ class LoadLearner:
                 k: float(partial.get(k, 0.0)) for k in self._partial
             }
             self._current_day = data.get("current_day")
+            self._slot_history = [
+                [float(v) for v in day][:SLOTS_PER_DAY]
+                for day in data.get("slot_history", [])
+                if len(day) == SLOTS_PER_DAY
+            ][-MAX_DAYS:]
+            sp = data.get("slot_partial") or []
+            if len(sp) == SLOTS_PER_DAY:
+                self._slot_partial = [float(v) for v in sp]
         self._loaded = True
         _LOGGER.debug(
             "LoadLearner loaded: %d days evening history, current_day=%s",
@@ -102,6 +120,8 @@ class LoadLearner:
             "history": self._history,
             "partial": self._partial,
             "current_day": self._current_day,
+            "slot_history": self._slot_history,
+            "slot_partial": [round(v, 4) for v in self._slot_partial],
         })
 
     async def async_record(self, now: datetime, load_kw: float | None) -> None:
@@ -126,6 +146,10 @@ class LoadLearner:
                 for key in self._history:
                     self._history[key].append(round(self._partial[key], 3))
                     self._history[key] = self._history[key][-MAX_DAYS:]
+                self._slot_history.append(
+                    [round(v, 4) for v in self._slot_partial]
+                )
+                self._slot_history = self._slot_history[-MAX_DAYS:]
                 _LOGGER.debug(
                     "LoadLearner rollover %s -> %s (recorded)",
                     self._current_day, today,
@@ -137,6 +161,7 @@ class LoadLearner:
                 )
             for key in self._partial:
                 self._partial[key] = 0.0
+            self._slot_partial = [0.0] * SLOTS_PER_DAY
             self._current_day = today
             self._day_had_data = False
             self._last_ts = None  # don't integrate across the rollover boundary
@@ -146,10 +171,12 @@ class LoadLearner:
         if self._last_ts is not None and load_kw is not None:
             dt_seconds = (now - self._last_ts).total_seconds()
             if 0 < dt_seconds <= MAX_GAP_SECONDS:
+                kwh = load_kw * (dt_seconds / 3600.0)
                 band = _band_of(now.hour)
                 if band is not None:
-                    self._partial[band] += load_kw * (dt_seconds / 3600.0)
-                    self._day_had_data = True
+                    self._partial[band] += kwh
+                self._slot_partial[_slot_of(now)] += kwh
+                self._day_had_data = True
         self._last_ts = now
 
         if (
@@ -187,6 +214,7 @@ class LoadLearner:
 
         # buckets[date_iso][band] = kwh, summed across all load entities.
         buckets: dict[str, dict[str, float]] = {}
+        slot_buckets: dict[str, list[float]] = {}
 
         def _band_energy(states: list, scale: float) -> None:
             prev_t: datetime | None = None
@@ -207,13 +235,17 @@ class LoadLearner:
                         # The prior value was held over [prev_t, ts); attribute
                         # its energy to that interval's local day and window.
                         local = dt_util.as_local(prev_t)
+                        day = local.date().isoformat()
+                        kwh = prev_v * (dt_seconds / 3600.0)
+                        day_bucket = buckets.setdefault(
+                            day, {"morning": 0.0, "daytime": 0.0, "evening": 0.0},
+                        )
                         band = _band_of(local.hour)
                         if band is not None:
-                            day = local.date().isoformat()
-                            day_bucket = buckets.setdefault(
-                                day, {"morning": 0.0, "daytime": 0.0, "evening": 0.0},
-                            )
-                            day_bucket[band] += prev_v * (dt_seconds / 3600.0)
+                            day_bucket[band] += kwh
+                        slot_buckets.setdefault(
+                            day, [0.0] * SLOTS_PER_DAY,
+                        )[_slot_of(local)] += kwh
                 prev_t, prev_v = ts, value
 
         recorder = get_instance(hass)
@@ -243,6 +275,11 @@ class LoadLearner:
             self._history[key] = [
                 round(buckets[d][key], 3) for d in complete_days
             ]
+        self._slot_history = [
+            [round(v, 4) for v in slot_buckets.get(d, [0.0] * SLOTS_PER_DAY)]
+            for d in complete_days
+        ]
+        self._slot_partial = [0.0] * SLOTS_PER_DAY
         # Keep accumulating today's partial live rather than double-counting it.
         self._current_day = today
         self._day_had_data = False
@@ -278,3 +315,31 @@ class LoadLearner:
     def days_learned(self) -> int:
         """Number of complete days in the trailing history."""
         return len(self._history["evening"])
+
+    def slot_profile(self, seeds: dict[str, float], night_kw: float) -> list[float]:
+        """kWh per half-hour of the day (48 values), local time.
+
+        Trailing average of the learned half-hour days. Until a full day with
+        the profile exists, spread each band's learned (or seed) kWh evenly over
+        its half-hours, with `night_kw` held flat outside the bands.
+        """
+        if self._slot_history:
+            n = len(self._slot_history)
+            return [
+                sum(day[i] for day in self._slot_history) / n
+                for i in range(SLOTS_PER_DAY)
+            ]
+        out = [night_kw * 0.5] * SLOTS_PER_DAY
+        for key, (a, b) in (
+            ("morning", MORNING_BAND), ("daytime", DAYTIME_BAND),
+            ("evening", EVENING_BAND),
+        ):
+            per = self._avg(key, seeds.get(key, 0.0)) / ((b - a) * 2)
+            for i in range(a * 2, b * 2):
+                out[i] = per
+        return out
+
+    @property
+    def profile_days(self) -> int:
+        """Days in the half-hour profile history."""
+        return len(self._slot_history)

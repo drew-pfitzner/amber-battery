@@ -115,8 +115,28 @@ from .const import (
     OUTAGE_PREP_START_HOUR,
     OUTAGE_PREP_END_HOUR,
     SPIKE_MISSION_ENTITY,
+    MODE_PLAN_CHARGE,
+    MODE_PLAN_EXPORT,
+    AMBER_GENERAL_PRICE,
+    OPT_PLANNER_WEAR_COST,
+    OPT_PLANNER_EXPORT_KW,
+    OPT_PLANNER_EVENING_FLOOR,
+    PLANNER_INTERVAL_S,
+    AMBER_FORECAST_CACHE_S,
+    DEFAULT_PLANNER_WEAR_COST,
+    DEFAULT_PLANNER_EXPORT_KW,
+    DEFAULT_PLANNER_EVENING_FLOOR,
+    PLANNER_EFFICIENCY,
+    PLANNER_BATT_CHARGE_KW,
+    PLANNER_BATT_DISCHARGE_KW,
+    PLANNER_NIGHT_SEED_KW,
+    PLANNER_FLOOR_FROM_HOUR,
+    PLANNER_RATE_MARGIN_KW,
+    PLANNER_MIN_RATE_KW,
+    PLANNER_PLAN_ATTR_SLOTS,
 )
-from .learning import LoadLearner, MORNING_BAND
+from .learning import LoadLearner, MORNING_BAND, EVENING_BAND
+from . import planner as plan_mod
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -157,6 +177,8 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
             MODE_GRID_CHARGE: config_entry.options.get("grid_charge_enabled", False),
             MODE_OUTAGE_PREP: config_entry.options.get("outage_prep_enabled", False),
             MODE_MORNING_EXPORT: config_entry.options.get("morning_export_enabled", False),
+            MODE_PLAN_CHARGE: config_entry.options.get("plan_charge_enabled", False),
+            MODE_PLAN_EXPORT: config_entry.options.get("plan_export_enabled", False),
         }
 
         self.device_info = DeviceInfo(
@@ -168,9 +190,20 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
             entry_type=DeviceEntryType.SERVICE,
         )
 
-        # Forecast cache for GRID_CHARGE
-        self._forecast_cache: list[dict] | None = None
-        self._forecast_cache_time: datetime | None = None
+        # Amber forecast cache, per channel ("general" / "feed_in").
+        self._forecast_cache: dict[str, list[dict]] = {}
+        self._forecast_cache_time: dict[str, datetime] = {}
+        # Forecast planner: the plan priced at Amber's predicted feed-in (used
+        # for exports), the cautious one priced at the low band (used for grid
+        # buying, so we never buy for a spike that may not come), when they
+        # were made, and this cycle's decision.
+        self._plan: plan_mod.Plan | None = None
+        self._plan_cautious: plan_mod.Plan | None = None
+        self._plan_time: datetime | None = None
+        self._plan_status: str = "waiting"
+        self._plan_charge_active: bool = False
+        self._plan_export_active: bool = False
+        self._plan_rate_kw: float = 0.0
         self._forecast_warned_monotonic: float | None = None
         self._grid_charge_active: bool = False
         self._grid_charge_target: float = DEFAULT_GRID_CHARGE_MAX_SOC
@@ -241,6 +274,15 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
             ),
             OPT_MORNING_EXPORT_TAKEOVER_HOUR: options.get(
                 OPT_MORNING_EXPORT_TAKEOVER_HOUR, DEFAULT_MORNING_EXPORT_TAKEOVER_HOUR,
+            ),
+            OPT_PLANNER_WEAR_COST: options.get(
+                OPT_PLANNER_WEAR_COST, DEFAULT_PLANNER_WEAR_COST,
+            ),
+            OPT_PLANNER_EXPORT_KW: options.get(
+                OPT_PLANNER_EXPORT_KW, DEFAULT_PLANNER_EXPORT_KW,
+            ),
+            OPT_PLANNER_EVENING_FLOOR: options.get(
+                OPT_PLANNER_EVENING_FLOOR, DEFAULT_PLANNER_EVENING_FLOOR,
             ),
             OPT_OUTAGE_DATE: options.get(OPT_OUTAGE_DATE, ""),
             OPT_OUTAGE_TARGET_SOC: options.get(
@@ -335,8 +377,25 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
             else:
                 mean_soc = (soc_1 + soc_2) / 2
 
-                # Pre-compute GRID_CHARGE condition asynchronously before priority evaluation
-                if self.is_mode_enabled(MODE_GRID_CHARGE):
+                # Forecast planner: re-plan when due (always — shadow when its
+                # modes are off), then decide this cycle's PLAN_* action.
+                # A planner fault must never stop the rest of the stack.
+                try:
+                    await self._async_update_plan(mean_soc)
+                    self._evaluate_plan(mean_soc)
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.warning("Planner step failed: %s", err)
+                    self._plan_status = "error"
+                    self._plan = self._plan_cautious = None
+                    self._plan_charge_active = self._plan_export_active = False
+
+                # Pre-compute GRID_CHARGE condition asynchronously before priority
+                # evaluation. Planner charging, when on, replaces it.
+                if self.is_mode_enabled(MODE_PLAN_CHARGE):
+                    self._grid_charge_active = False
+                    self._clear_charge_latches()
+                    self._grid_charge_target = self._compute_grid_charge_target()
+                elif self.is_mode_enabled(MODE_GRID_CHARGE):
                     self._grid_charge_active = await self._async_evaluate_grid_charge(mean_soc)
                 else:
                     self._grid_charge_active = False
@@ -362,7 +421,7 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
                     # Restore grid limits when leaving a mode that constrains them
                     if self._current_mode in (
                         MODE_GRID_CHARGE, MODE_OUTAGE_PREP, MODE_MORNING_EXPORT,
-                        MODE_SPIKE_MISSION,
+                        MODE_SPIKE_MISSION, MODE_PLAN_CHARGE, MODE_PLAN_EXPORT,
                     ):
                         await self._restore_all_grid_limits()
                     self._current_mode = new_mode
@@ -426,6 +485,9 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
                 "outage_prep_active": self._current_mode == MODE_OUTAGE_PREP,
                 "morning_export_active": self._current_mode == MODE_MORNING_EXPORT,
                 "spike_mission_active": self._current_mode == MODE_SPIKE_MISSION,
+                "plan_charge_active": self._current_mode == MODE_PLAN_CHARGE,
+                "plan_export_active": self._current_mode == MODE_PLAN_EXPORT,
+                **self._plan_data(),
                 "morning_export_floor_soc": self._morning_export_floor,
                 "next_morning_peak": self._next_morning_peak,
                 "next_evening_peak": self._next_evening_peak,
@@ -484,10 +546,19 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
             if self._check_outage_prep_conditions():
                 return MODE_OUTAGE_PREP
 
-        # Priority 3: GRID_CHARGE (two-peak charger)
-        if self.is_mode_enabled(MODE_GRID_CHARGE):
+        # Priority 3: PLAN_CHARGE (planner buying), else GRID_CHARGE
+        if self.is_mode_enabled(MODE_PLAN_CHARGE):
+            if self._plan_charge_active:
+                return MODE_PLAN_CHARGE
+        elif self.is_mode_enabled(MODE_GRID_CHARGE):
             if self._check_grid_charge_conditions():
                 return MODE_GRID_CHARGE
+
+        # Priority 3½: PLAN_EXPORT (planner selling) — outranks MORNING_EXPORT,
+        # which it generalises.
+        if self.is_mode_enabled(MODE_PLAN_EXPORT):
+            if self._plan_export_active:
+                return MODE_PLAN_EXPORT
 
         # Priority 4: MORNING_EXPORT — outranks REBALANCE so the two packs aren't
         # shuffling energy between themselves while we are trying to sell it.
@@ -543,7 +614,10 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
         # in the same window makes them fight — one charges from grid while the
         # other discharges to it. Grid charge already outranks REBALANCE; this
         # also blocks it in any cycle where charging is engaged.
-        if self._grid_charge_active or self._outage_prep_active:
+        if (
+            self._grid_charge_active or self._outage_prep_active
+            or self._plan_charge_active
+        ):
             return False
 
         # Require grid connection on both plants
@@ -579,17 +653,22 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
 
         return True
 
-    async def _async_fetch_amber_forecasts(self) -> list[dict] | None:
-        """Fetch Amber forecasts, using a 15-minute cache."""
+    async def _async_fetch_amber_forecasts(
+        self, channel: str = "general",
+    ) -> list[dict] | None:
+        """Fetch Amber forecasts for one channel ("general" or "feed_in"),
+        cached for AMBER_FORECAST_CACHE_S. Feed-in prices come back positive
+        when we are paid (the Amber integration flips the sign)."""
         now = dt_util.now()
 
         # Return cached data if fresh
+        cached_at = self._forecast_cache_time.get(channel)
         if (
-            self._forecast_cache is not None
-            and self._forecast_cache_time is not None
-            and (now - self._forecast_cache_time).total_seconds() < 900
+            channel in self._forecast_cache
+            and cached_at is not None
+            and (now - cached_at).total_seconds() < AMBER_FORECAST_CACHE_S
         ):
-            return self._forecast_cache
+            return self._forecast_cache[channel]
 
         # Discover Amber config entry
         amber_entries = self.hass.config_entries.async_entries("amberelectric")
@@ -605,8 +684,8 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
         # only ever via the last-minute forced path (seen 2026-08-08/09). Try the
         # current signature first, fall back to the legacy one.
         attempts = (
-            {"config_entry_id": entry.entry_id, "channel_type": "general"},
-            {"config_entry": entry.title, "channel_type": "general"},
+            {"config_entry_id": entry.entry_id, "channel_type": channel},
+            {"config_entry": entry.title, "channel_type": channel},
         )
         last_err: Exception | None = None
         for payload in attempts:
@@ -627,10 +706,12 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
                 self._warn_forecast("Amber get_forecasts returned empty list")
                 return None
 
-            self._forecast_cache = forecasts
-            self._forecast_cache_time = now
+            self._forecast_cache[channel] = forecasts
+            self._forecast_cache_time[channel] = now
             self._forecast_warned_monotonic = None
-            _LOGGER.debug("Cached %d Amber forecast intervals", len(forecasts))
+            _LOGGER.debug(
+                "Cached %d Amber %s forecast intervals", len(forecasts), channel,
+            )
             return forecasts
 
         self._warn_forecast(f"Failed to fetch Amber forecasts: {last_err}")
@@ -1561,6 +1642,272 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
             self._observed_charge_samples,
         )
 
+    # ------------------------------------------------------------ planner ----
+
+    def _planner_params(self) -> plan_mod.Params:
+        """Plant limits and money settings for the planner, from live options."""
+        capacity = 2 * self.config_entry.data.get(CONF_CAPACITY_KWH, 24.5)
+        pct = capacity / 100.0
+        backup = self._backup_reserve_soc()
+        min_reserve = self._opts[OPT_GRID_CHARGE_MIN_RESERVE_SOC]
+        return plan_mod.Params(
+            capacity_kwh=capacity,
+            backup_kwh=backup * pct,
+            export_floor_kwh=max(backup, min_reserve) * pct,
+            grid_max_kwh=self._opts[OPT_GRID_CHARGE_MAX_SOC] * pct,
+            grid_charge_kw=self._opts[OPT_GRID_CHARGE_RATE_KW],
+            batt_charge_kw=PLANNER_BATT_CHARGE_KW,
+            batt_discharge_kw=PLANNER_BATT_DISCHARGE_KW,
+            export_kw=self._opts[OPT_PLANNER_EXPORT_KW],
+            import_kw=2 * DEFAULT_MAX_GRID_LIMIT,
+            eff_charge=PLANNER_EFFICIENCY,
+            eff_discharge=PLANNER_EFFICIENCY,
+            wear=self._opts[OPT_PLANNER_WEAR_COST],
+        )
+
+    def _solcast_pv_map(self) -> dict[datetime, float]:
+        """Solcast half-hour forecast (avg kW) keyed by UTC period start, from
+        the today + tomorrow sensors' `detailedForecast` attribute."""
+        out: dict[datetime, float] = {}
+        for ent in (
+            self._solcast_today_entity(),
+            self.config_entry.data.get(CONF_SOLCAST_TOMORROW),
+        ):
+            state = self.hass.states.get(ent) if ent else None
+            if state is None:
+                continue
+            for row in state.attributes.get("detailedForecast") or []:
+                try:
+                    start = row["period_start"]
+                    if isinstance(start, str):
+                        start = datetime.fromisoformat(start)
+                    out[dt_util.as_utc(start)] = float(row["pv_estimate"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+        return out
+
+    def _load_profile_fn(self):
+        """Callable: UTC half-hour start → learned kWh for that half-hour."""
+        profile = self._learner.slot_profile(
+            {
+                "morning": DEFAULT_SEED_MORNING_KWH,
+                "daytime": DEFAULT_SEED_DAYTIME_KWH,
+                "evening": DEFAULT_SEED_EVENING_KWH,
+            },
+            PLANNER_NIGHT_SEED_KW,
+        )
+
+        def load_at(when: datetime) -> float:
+            local = dt_util.as_local(when)
+            return profile[local.hour * 2 + (1 if local.minute >= 30 else 0)]
+
+        return load_at
+
+    async def _async_update_plan(self, mean_soc: float) -> None:
+        """Re-plan every PLANNER_INTERVAL_S (and on start). Runs whether or not
+        the PLAN_* modes are on, so the plan can be watched in shadow first."""
+        now = dt_util.now()
+        if (
+            self._plan_time is not None
+            and (now - self._plan_time).total_seconds() < PLANNER_INTERVAL_S
+        ):
+            return
+        self._plan_time = now
+        general = await self._async_fetch_amber_forecasts("general")
+        feed_in = await self._async_fetch_amber_forecasts("feed_in")
+        if not general or not feed_in:
+            self._plan_status = "no forecast"
+            self._plan = self._plan_cautious = None
+            return
+
+        pv_map = self._solcast_pv_map()
+        load_at = self._load_profile_fn()
+        params = self._planner_params()
+        evening_floor = self._opts[OPT_PLANNER_EVENING_FLOOR]
+        live_pv = self._get_combined_pv_kw()
+        live_load = self._get_combined_load_kw()
+        live_import = self._get_state_float(AMBER_GENERAL_PRICE)
+        live_feed = self._get_state_float(AMBER_FEED_IN_PRICE)
+        tz = getattr(
+            dt_util, "get_default_time_zone", lambda: dt_util.DEFAULT_TIME_ZONE,
+        )()
+
+        def _work():
+            slots = plan_mod.build_slots(
+                general, feed_in, now,
+                pv_kw_at=lambda t: pv_map.get(t),
+                load_kwh_at=load_at,
+                live_pv_kw=live_pv, live_load_kw=live_load,
+                live_import=live_import, live_feed_in=live_feed,
+            )
+            if evening_floor:
+                plan_mod.apply_evening_floor(
+                    slots, reserve_kwh=params.export_floor_kwh,
+                    load_kwh_at=load_at, tz=tz,
+                    floor_from_hour=PLANNER_FLOOR_FROM_HOUR,
+                    evening_start_hour=EVENING_BAND[0],
+                    evening_end_hour=EVENING_BAND[1],
+                )
+            return (
+                plan_mod.solve(slots, mean_soc, params, now=now),
+                plan_mod.solve(slots, mean_soc, params, cautious=True, now=now),
+            )
+
+        try:
+            plan, cautious = await self.hass.async_add_executor_job(_work)
+        except Exception as err:  # noqa: BLE001 — never let the planner stop Sentinel
+            _LOGGER.warning("Planner failed: %s", err)
+            self._plan_status = "error"
+            self._plan = self._plan_cautious = None
+            return
+        if not plan.slots:
+            self._plan_status = "no forecast"
+            self._plan = self._plan_cautious = None
+            return
+        self._plan, self._plan_cautious = plan, cautious
+        self._plan_status = "ok" if pv_map else "ok (no solar forecast)"
+        first = plan.slots[0]
+        _LOGGER.debug(
+            "Plan: %d slots to %s, gain $%.2f; now %s → %.1f%% (sell ≥ %.2f, "
+            "buy ≤ %.2f); cautious now %s",
+            len(plan.slots), plan.slots[-1].end.isoformat(), plan.gain,
+            first.action, first.soc_end, first.sell_min, first.buy_max,
+            cautious.slots[0].action if cautious.slots else "-",
+        )
+
+    def _evaluate_plan(self, mean_soc: float) -> None:
+        """Decide this cycle's PLAN_CHARGE / PLAN_EXPORT from the current slot
+        and the *live* prices. Computed even when the modes are off, so the
+        shadow sensors show what the planner would be doing right now."""
+        self._plan_charge_active = False
+        self._plan_export_active = False
+        self._plan_rate_kw = 0.0
+        if self._plan is None or self._plan_cautious is None:
+            return
+        now = dt_util.now()
+        slot = self._plan.slot_at(now)
+        cslot = self._plan_cautious.slot_at(now)
+        if slot is None:
+            return
+        live_feed = self._get_state_float(AMBER_FEED_IN_PRICE)
+        live_import = self._get_state_float(AMBER_GENERAL_PRICE)
+        on_grid = self._is_grid_connected()
+
+        # Sell: the predicted plan says export, and the live feed-in clears
+        # the slot's break-even. Battery exports also stop at the floor.
+        if (
+            slot.action == plan_mod.ACTION_EXPORT
+            and on_grid
+            and live_feed is not None
+            and live_feed >= slot.sell_min
+        ):
+            floor = self._kwh_to_soc(self._planner_params().export_floor_kwh)
+            draining = slot.soc_end < slot.soc_start
+            if not draining or mean_soc > max(floor, slot.soc_end - 1.0):
+                hours = max(1e-6, (slot.end - slot.start).total_seconds() / 3600)
+                rate = -slot.grid_kwh / hours
+                self._plan_export_active = True
+                self._plan_rate_kw = self._quantise_rate(
+                    rate, self._opts[OPT_PLANNER_EXPORT_KW],
+                )
+                return
+
+        # Buy: only when the cautious plan (feed-in at the low band) also
+        # wants to charge, and the live import is at or under its limit.
+        if (
+            cslot is not None
+            and cslot.action == plan_mod.ACTION_CHARGE
+            and on_grid
+            and live_import is not None
+            and live_import <= cslot.buy_max
+            and mean_soc < self._opts[OPT_GRID_CHARGE_MAX_SOC]
+        ):
+            hours = max(1e-6, (cslot.end - cslot.start).total_seconds() / 3600)
+            rate = max(0.0, cslot.grid_kwh) / hours + PLANNER_RATE_MARGIN_KW
+            self._plan_charge_active = True
+            self._plan_rate_kw = self._quantise_rate(
+                rate, self._opts[OPT_GRID_CHARGE_RATE_KW],
+            )
+
+    @staticmethod
+    def _quantise_rate(rate_kw: float, cap_kw: float) -> float:
+        """Round a setpoint to 0.5 kW inside [PLANNER_MIN_RATE_KW, cap], so a
+        re-plan that moves it by a few watts doesn't cost a Modbus write."""
+        rate = max(PLANNER_MIN_RATE_KW, min(cap_kw, rate_kw))
+        return round(rate * 2) / 2
+
+    def _plan_data(self) -> dict:
+        """Planner values for the sensors (the plan itself rides as attributes)."""
+        try:
+            return self._plan_data_inner()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Planner sensor data failed: %s", err)
+            return {"plan_status": "error", "plan_action": None,
+                    "plan_gain": None, "plan_slots": [], "plan_detail": {}}
+
+    def _plan_data_inner(self) -> dict:
+        plan, cautious = self._plan, self._plan_cautious
+        if plan is None:
+            return {
+                "plan_status": self._plan_status,
+                "plan_action": None,
+                "plan_gain": None,
+                "plan_slots": [],
+                "plan_detail": {},
+            }
+        now = dt_util.now()
+        slot = plan.slot_at(now)
+        cslot = cautious.slot_at(now) if cautious else None
+        if self._plan_export_active:
+            action = plan_mod.ACTION_EXPORT
+        elif self._plan_charge_active:
+            action = plan_mod.ACTION_CHARGE
+        else:
+            action = plan_mod.ACTION_SELF
+        rows = []
+        for s, c in zip(
+            plan.slots[:PLANNER_PLAN_ATTR_SLOTS],
+            (cautious.slots if cautious else plan.slots)[:PLANNER_PLAN_ATTR_SLOTS],
+        ):
+            rows.append({
+                "t": dt_util.as_local(s.start).isoformat(timespec="minutes"),
+                "a": s.action,
+                "ca": c.action,
+                "soc": s.soc_end,
+                "self": s.soc_self,
+                "grid": s.grid_kwh,
+                "imp": s.imp,
+                "exp": s.exp,
+                "sell": s.sell_min,
+                "pv": s.pv_kwh,
+                "load": s.load_kwh,
+            })
+        detail = {
+            "made": self._plan_time.isoformat() if self._plan_time else None,
+            "until": dt_util.as_local(plan.slots[-1].end).isoformat(),
+            "plan_value": round(-plan.cost, 2),
+            "self_value": round(-plan.baseline_cost, 2),
+            "cautious_gain": round(cautious.gain, 2) if cautious else None,
+            "end_value_per_kwh": round(plan.end_value, 3),
+            "slot_action": slot.action if slot else None,
+            "slot_target_soc": slot.soc_end if slot else None,
+            "sell_min": slot.sell_min if slot else None,
+            "cautious_action": cslot.action if cslot else None,
+            "buy_max": cslot.buy_max if cslot else None,
+            "rate_kw": self._plan_rate_kw,
+            "live_feed_in": self._get_state_float(AMBER_FEED_IN_PRICE),
+            "live_import": self._get_state_float(AMBER_GENERAL_PRICE),
+            "evening_floor": self._opts[OPT_PLANNER_EVENING_FLOOR],
+            "profile_days": self._learner.profile_days,
+        }
+        return {
+            "plan_status": self._plan_status,
+            "plan_action": action,
+            "plan_gain": round(plan.gain, 2),
+            "plan_slots": rows,
+            "plan_detail": detail,
+        }
+
     async def async_backfill_learning(self) -> int:
         """Seed the load learner from recorder history and refresh.
 
@@ -1590,6 +1937,10 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
             await self._async_apply_grid_charge()
         elif mode == MODE_MORNING_EXPORT:
             await self._async_apply_morning_export()
+        elif mode == MODE_PLAN_CHARGE:
+            await self._async_apply_grid_charge(self._plan_rate_kw)
+        elif mode == MODE_PLAN_EXPORT:
+            await self._async_apply_morning_export(self._plan_rate_kw)
         elif mode == MODE_SELF_CONSUMPTION:
             await self._async_apply_self_consumption()
         else:
@@ -1637,14 +1988,14 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
         await self._call_service_set_limit(config[CONF_IMPORT_LIMIT_1], DEFAULT_MAX_GRID_LIMIT)
         await self._call_service_set_limit(config[CONF_IMPORT_LIMIT_2], DEFAULT_MAX_GRID_LIMIT)
 
-    async def _async_apply_grid_charge(self) -> None:
+    async def _async_apply_grid_charge(self, rate_kw: float | None = None) -> None:
         """GRID_CHARGE: both batteries Command Charging (PV First) at configured rate.
 
         Proportionally shifts power toward the lower-SOC battery to naturally
         resolve imbalances during charging, avoiding REBALANCE contention.
         """
         config = self.config_entry.data
-        charge_rate_kw = self._opts[OPT_GRID_CHARGE_RATE_KW]
+        charge_rate_kw = rate_kw or self._opts[OPT_GRID_CHARGE_RATE_KW]
 
         soc_1 = self._get_state_float(config[CONF_SOC_1])
         soc_2 = self._get_state_float(config[CONF_SOC_2])
@@ -1678,7 +2029,7 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
         await self._call_service_set_limit(config[CONF_EXPORT_LIMIT_1], DEFAULT_MAX_GRID_LIMIT)
         await self._call_service_set_limit(config[CONF_EXPORT_LIMIT_2], DEFAULT_MAX_GRID_LIMIT)
 
-    async def _async_apply_morning_export(self) -> None:
+    async def _async_apply_morning_export(self, rate_kw: float | None = None) -> None:
         """MORNING_EXPORT: both packs Command Discharging (PV First), export capped
         at the configured rate.
 
@@ -1691,7 +2042,7 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
         brownout instead of a small, deliberate purchase.
         """
         config = self.config_entry.data
-        export_rate_kw = self._opts[OPT_MORNING_EXPORT_RATE_KW]
+        export_rate_kw = rate_kw or self._opts[OPT_MORNING_EXPORT_RATE_KW]
 
         soc_1 = self._get_state_float(config[CONF_SOC_1])
         soc_2 = self._get_state_float(config[CONF_SOC_2])

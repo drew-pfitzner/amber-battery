@@ -26,6 +26,14 @@ async def async_setup_entry(
         SentinelGridChargingActiveSensor(coordinator),
         SentinelOutagePrepActiveSensor(coordinator),
         SentinelMorningExportActiveSensor(coordinator),
+        SentinelFlagSensor(
+            coordinator, "plan_charge_active", "Plan Charge Active",
+            "mdi:battery-clock",
+        ),
+        SentinelFlagSensor(
+            coordinator, "plan_export_active", "Plan Export Active",
+            "mdi:cash-plus",
+        ),
     ]
 
     async_add_entities(sensors)
@@ -130,3 +138,20 @@ class SentinelMorningExportActiveSensor(CoordinatorEntity, BinarySensorEntity):
     @property
     def is_on(self) -> bool | None:
         return self.coordinator.data.get("morning_export_active", False)
+
+
+class SentinelFlagSensor(CoordinatorEntity, BinarySensorEntity):
+    """Generic running flag read from a coordinator data key."""
+
+    def __init__(self, coordinator, key: str, name: str, icon: str):
+        super().__init__(coordinator)
+        self._key = key
+        self._attr_unique_id = f"{DOMAIN}_{key}"
+        self._attr_name = name
+        self._attr_device_class = BinarySensorDeviceClass.RUNNING
+        self._attr_icon = icon
+        self._attr_device_info = coordinator.device_info
+
+    @property
+    def is_on(self) -> bool | None:
+        return self.coordinator.data.get(self._key, False)

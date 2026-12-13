@@ -26,6 +26,10 @@ from .const import (
     OPT_MORNING_EXPORT_MIN_PRICE,
     OPT_MORNING_EXPORT_RATE_KW,
     OPT_MORNING_EXPORT_TAKEOVER_HOUR,
+    OPT_PLANNER_WEAR_COST,
+    OPT_PLANNER_EXPORT_KW,
+    DEFAULT_PLANNER_WEAR_COST,
+    DEFAULT_PLANNER_EXPORT_KW,
     DEFAULT_MORNING_EXPORT_MIN_PRICE,
     DEFAULT_MORNING_EXPORT_RATE_KW,
     DEFAULT_MORNING_EXPORT_TAKEOVER_HOUR,
@@ -110,6 +114,27 @@ NUMBER_DESCRIPTIONS = [
         native_step=0.5,
         native_unit_of_measurement=UnitOfPower.KILO_WATT,
         option_key=OPT_MORNING_EXPORT_RATE_KW,
+    ),
+    SentinelNumberDescription(
+        key="planner_wear_cost",
+        name="Planner Wear Cost",
+        icon="mdi:battery-heart-variant",
+        native_min_value=0.0,
+        native_max_value=0.30,
+        native_step=0.005,
+        native_unit_of_measurement="$/kWh",
+        mode=NumberMode.BOX,
+        option_key=OPT_PLANNER_WEAR_COST,
+    ),
+    SentinelNumberDescription(
+        key="planner_export_kw",
+        name="Planner Export Ceiling",
+        icon="mdi:transmission-tower-export",
+        native_min_value=1.0,
+        native_max_value=24.0,
+        native_step=0.5,
+        native_unit_of_measurement=UnitOfPower.KILO_WATT,
+        option_key=OPT_PLANNER_EXPORT_KW,
     ),
     # --- Advanced tuning (disabled by default — enable in the entity settings
     #     if you ever need to touch them; sensible defaults otherwise) ---
@@ -231,6 +256,8 @@ class SentinelNumber(CoordinatorEntity, NumberEntity):
         OPT_MORNING_EXPORT_MIN_PRICE: DEFAULT_MORNING_EXPORT_MIN_PRICE,
         OPT_MORNING_EXPORT_RATE_KW: DEFAULT_MORNING_EXPORT_RATE_KW,
         OPT_MORNING_EXPORT_TAKEOVER_HOUR: DEFAULT_MORNING_EXPORT_TAKEOVER_HOUR,
+        OPT_PLANNER_WEAR_COST: DEFAULT_PLANNER_WEAR_COST,
+        OPT_PLANNER_EXPORT_KW: DEFAULT_PLANNER_EXPORT_KW,
     }
 
     @property
