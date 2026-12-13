@@ -54,7 +54,9 @@ mode whose trigger is true wins and is the only one to write controls that cycle
 | 1 | **FAILSAFE** | Any Sigen critical entity unavailable ≥2 polls OR HA switch off → Maximum Self Consumption + 12/12 limits |
 | 1½ | **SPIKE_MISSION** | `input_boolean.spike_exporting` on → Sentinel **yields** (writes nothing). The HA automation `automation.spike_mission_controller` sets that flag only while it is actually exporting; an armed mission waiting for the price leaves Sentinel running |
 | 2 | **OUTAGE_PREP** | Registered outage within prep window → charge to target SOC |
+| 3 | **PLAN_CHARGE** | Planner buying (replaces GRID_CHARGE while `Enable Planner Charging` is on): cautious plan says CHARGE now and live import ≤ its `buy_max`. See `PLANNER.md` |
 | 3 | **GRID_CHARGE** | Two-peak charger: detects the next **price-peak onset** from the Amber forecast and charges to a **learned** seasonal target (evening) / adaptive overnight cap (morning) in the cheapest window before it; forces if time-pressed |
+| 3½ | **PLAN_EXPORT** | Planner selling: predicted plan says EXPORT now and live feed-in ≥ its `sell_min`; battery exports stop at the floor (min reserve / evening floor) |
 | 4 | **MORNING_EXPORT** | Morning window + Amber feed-in ≥ min price + SOC above the learned sell-down floor → Command Discharging (PV First), export capped at the configured rate |
 | 5 | **REBALANCE** | SOC diff > threshold → discharge higher, charge lower at matched rate |
 | 6 | **SOLAR_CURTAIL** | Amber feed-in price < threshold (default $0.01) + solar producing → export limit 0 kW |
@@ -163,6 +165,19 @@ read-only `sensor.…learned_{morning,daytime,evening}_load` and `…learning_da
 
 ## Build Status
 
+### Forecast planner — 2026-12-14 (DEPLOYED in shadow, branch `feature/planner`)
+Design + rollout: `PLANNER.md`. Plans charge / self / export per half-hour over the
+Amber forecast for the most money in minus money out; acts only when its switches
+are on. Learner gained a half-hour load profile (`slot_profile`).
+- [x] `planner.py` + 8 offline tests (`tests/test_planner.py`); coordinator harness
+  run on 2026-12-14's real forecasts (export at 14 kW when the spike arrives, none
+  when it fizzles, solar-only sale at the evening floor).
+- [x] Deployed 07:58 + fix 08:01 (live files verified identical to
+  `fix/grid-status-on-grid` first; backup in session scratchpad). Backfill run.
+  First live plan: gain **$8.41** vs self-consumption.
+- [ ] Shadow week → `Enable Planner Export` → `Enable Planner Charging` →
+  evening floor off.
+
 ### Self-Running Optimisation — Stages 1–4 (BUILT, NOT DEPLOYED — 2026-07-27)
 Branch `feature/self-running-optimisation`; design in `OPTIMISATION_PLAN.md`.
 Supersedes the SPIKE_EXPORT, MORNING_FLOOR, and solar-adaptive/two-phase
@@ -183,6 +198,19 @@ GRID_CHARGE work in the phase logs below.
 - [ ] **Deploy & test:** Samba-copy `custom_components/sentinel/`, clear
   `__pycache__`, restart HA. Removed old entities orphan (unavailable) until
   deleted. Learner runs on seeds ~1–2 weeks before it fully self-tunes.
+
+### Grid-status fix — 2026-12-08 (DEPLOYED, branch `fix/grid-status-on-grid`)
+REBALANCE had been silently dead since ~2026-12-05: the Sigen integration
+changed `sensor.sigen_plant*_grid_connection_status` from `On Grid` to the enum
+key `on_grid` (UI label unchanged), and `_is_grid_connected()` compared against
+the exact old string, so it always returned False. Found with the packs at
+22.8 / 53.0 %. Now matches `GRID_ON_STATES` (`On Grid`, `on_grid`).
+- [x] Live files verified identical to `master` first; copied `const.py` +
+  `coordinator.py` over Samba, pycache cleared, HA restarted 05:47.
+- [x] REBALANCE engaged at 05:48:30: Plant 1 charging +4.1 kW, Plant 2
+  discharging 6.5 kW, per-plant grid +5.3 / −5.0 kW (net ≈ 0.3 kW).
+- **Lesson:** any Sentinel check on a Sigen *enum* sensor must match the raw
+  state, not the UI label. This was the only such string comparison.
 
 ### SPIKE_MISSION — 2026-10-12 (DEPLOYED)
 Manual price-spike export is flown by an HA automation from the `/spike-control`

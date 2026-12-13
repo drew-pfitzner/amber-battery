@@ -17,6 +17,8 @@ MODE_OUTAGE_PREP = "OUTAGE_PREP"
 MODE_GRID_CHARGE = "GRID_CHARGE"
 MODE_REBALANCE = "REBALANCE"
 MODE_MORNING_EXPORT = "MORNING_EXPORT"
+MODE_PLAN_CHARGE = "PLAN_CHARGE"
+MODE_PLAN_EXPORT = "PLAN_EXPORT"
 MODE_SOLAR_CURTAIL = "SOLAR_CURTAIL"
 MODE_SELF_CONSUMPTION = "SELF_CONSUMPTION"
 
@@ -80,6 +82,11 @@ OPT_GRID_CHARGE_MAX_SOC = "grid_charge_max_soc"
 OPT_MORNING_EXPORT_MIN_PRICE = "morning_export_min_price"
 OPT_MORNING_EXPORT_RATE_KW = "morning_export_rate_kw"
 OPT_MORNING_EXPORT_TAKEOVER_HOUR = "morning_export_takeover_hour"
+
+# Options keys — forecast planner
+OPT_PLANNER_WEAR_COST = "planner_wear_cost"
+OPT_PLANNER_EXPORT_KW = "planner_export_kw"
+OPT_PLANNER_EVENING_FLOOR = "planner_evening_floor"
 
 # Options keys — outage prep
 OPT_OUTAGE_DATE = "outage_date"               # ISO date string (YYYY-MM-DD) or ""
@@ -249,15 +256,39 @@ DEFAULT_BACKUP_SOC_2 = "number.sigen_plant_2_ess_backup_state_of_charge"
 DEFAULT_EXPORT_POWER_2 = "sensor.sigen_plant_2_grid_export_power"
 DEFAULT_IMPORT_POWER_2 = "sensor.sigen_plant_2_grid_import_power"
 
-# Amber feed-in price sensor
+# Amber price sensors (live, current 5-min interval)
 AMBER_FEED_IN_PRICE = "sensor.hill_end_feed_in_price"
+AMBER_GENERAL_PRICE = "sensor.hill_end_general_price"
 
 # Grid connection status sensors (not configurable — known Sigen entity IDs)
 GRID_CONNECTION_1 = "sensor.sigen_plant_grid_connection_status"
 GRID_CONNECTION_2 = "sensor.sigen_plant_2_grid_connection_status"
+# Values meaning "on grid". The Sigen integration reported "On Grid" until
+# ~2026-12-05, then switched to the enum key "on_grid" (the UI still shows
+# "On Grid"). An exact match on the old string silently disabled REBALANCE
+# and OUTAGE_PREP's grid check for days, so accept both.
+GRID_ON_STATES = frozenset({"On Grid", "on_grid"})
 
 # Battery mode names (as they appear in sigen_plant remote_ems_control_mode select)
 MODE_MAXIMUM_SELF_CONSUMPTION = "Maximum Self Consumption"
 MODE_COMMAND_CHARGING_GRID_FIRST = "Command Charging (Grid First)"
 MODE_COMMAND_CHARGING_PV_FIRST = "Command Charging (PV First)"
 MODE_COMMAND_DISCHARGING_PV_FIRST = "Command Discharging (PV First)"
+
+# Forecast planner (planner.py) — see PLANNER.md. It re-plans every
+# PLANNER_INTERVAL_S from the Amber import + feed-in forecasts, Solcast and the
+# learned half-hour load, and always runs (shadow) so its plan and expected $
+# are visible; PLAN_CHARGE / PLAN_EXPORT act on it only when switched on.
+PLANNER_INTERVAL_S = 300
+AMBER_FORECAST_CACHE_S = 300
+DEFAULT_PLANNER_WEAR_COST = 0.03     # $ per kWh taken out of the pack
+DEFAULT_PLANNER_EXPORT_KW = 14.0     # export ceiling, both plants (~7 kW each)
+DEFAULT_PLANNER_EVENING_FLOOR = True  # hard evening cover on until trusted
+PLANNER_EFFICIENCY = 0.95            # each way (~90 % round trip)
+PLANNER_BATT_CHARGE_KW = 20.0        # most the packs take (~10 kW each)
+PLANNER_BATT_DISCHARGE_KW = 24.0     # 12 kW inverter each
+PLANNER_NIGHT_SEED_KW = 0.8          # night load until the half-hour profile exists
+PLANNER_FLOOR_FROM_HOUR = 12         # evening floor applies from here to 22:00
+PLANNER_RATE_MARGIN_KW = 0.5         # added to the planned import while charging
+PLANNER_MIN_RATE_KW = 1.0            # smallest charge / export setpoint used
+PLANNER_PLAN_ATTR_SLOTS = 48         # half-hours of plan shown on the sensor

@@ -68,6 +68,8 @@ async def async_setup_entry(
             coordinator, "learning_days", "Learning Days", "mdi:calendar-check", None,
         ),
         SentinelPeakTimeSensor(coordinator, "next_morning_peak", "Next Morning Peak"),
+        SentinelPlanActionSensor(coordinator),
+        SentinelPlanGainSensor(coordinator),
         SentinelPeakTimeSensor(coordinator, "next_evening_peak", "Next Evening Peak"),
     ]
 
@@ -373,3 +375,54 @@ class SentinelDailyBatteryChargeSensor(SentinelDailyEnergySensor):
             icon="mdi:battery-arrow-up",
             power_key="net_battery_charge",
         )
+
+
+class SentinelPlanActionSensor(CoordinatorEntity, SensorEntity):
+    """What the forecast planner would do right now (CHARGE / EXPORT / SELF),
+    whether or not its modes are switched on. The whole plan rides in the
+    attributes: `slots` (half-hour rows: t, a = action, ca = cautious action,
+    soc = planned SOC at slot end, self = SOC under plain self-consumption,
+    grid kWh, imp/exp $/kWh, sell = live feed-in needed to sell, pv, load) and
+    the decision detail for the current slot."""
+
+    _unrecorded_attributes = frozenset({"slots"})
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{DOMAIN}_plan_action"
+        self._attr_name = "Plan Action"
+        self._attr_icon = "mdi:chart-timeline-variant-shimmer"
+        self._attr_device_info = coordinator.device_info
+
+    @property
+    def native_value(self):
+        data = self.coordinator.data or {}
+        return data.get("plan_action") or data.get("plan_status")
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        data = self.coordinator.data or {}
+        return {
+            "status": data.get("plan_status"),
+            **(data.get("plan_detail") or {}),
+            "slots": data.get("plan_slots") or [],
+        }
+
+
+class SentinelPlanGainSensor(CoordinatorEntity, SensorEntity):
+    """$ the plan expects to make over plain self-consumption, across the
+    forecast horizon (positive = the planner earns this much more)."""
+
+    _attr_state_class = SensorStateClass.MEASUREMENT
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{DOMAIN}_plan_gain"
+        self._attr_name = "Plan Expected Gain"
+        self._attr_icon = "mdi:cash-multiple"
+        self._attr_native_unit_of_measurement = "$"
+        self._attr_device_info = coordinator.device_info
+
+    @property
+    def native_value(self):
+        return (self.coordinator.data or {}).get("plan_gain")

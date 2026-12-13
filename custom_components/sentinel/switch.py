@@ -14,6 +14,10 @@ from .const import (
     MODE_GRID_CHARGE,
     MODE_OUTAGE_PREP,
     MODE_MORNING_EXPORT,
+    MODE_PLAN_CHARGE,
+    MODE_PLAN_EXPORT,
+    OPT_PLANNER_EVENING_FLOOR,
+    DEFAULT_PLANNER_EVENING_FLOOR,
 )
 
 
@@ -58,6 +62,18 @@ SWITCH_DESCRIPTIONS = [
         mode_key=MODE_MORNING_EXPORT,
     ),
     SentinelSwitchDescription(
+        key="plan_charge_enabled",
+        name="Enable Planner Charging",
+        icon="mdi:battery-clock",
+        mode_key=MODE_PLAN_CHARGE,
+    ),
+    SentinelSwitchDescription(
+        key="plan_export_enabled",
+        name="Enable Planner Export",
+        icon="mdi:cash-plus",
+        mode_key=MODE_PLAN_EXPORT,
+    ),
+    SentinelSwitchDescription(
         key="outage_prep_enabled",
         name="Enable Outage Prep",
         icon="mdi:shield-alert",
@@ -68,7 +84,17 @@ SWITCH_DESCRIPTIONS = [
 
 # No option switches at present. GRID_CHARGE is always adaptive (targets are
 # learned) — the old "Grid Charge Adaptive Target" toggle was removed in Stage 4.
-OPTION_SWITCH_DESCRIPTIONS: list[SentinelOptionSwitchDescription] = []
+# Planner Evening Floor: the hard evening cover. On by default; turn off once
+# the shadow week shows the planner can be trusted to keep it by itself.
+OPTION_SWITCH_DESCRIPTIONS: list[SentinelOptionSwitchDescription] = [
+    SentinelOptionSwitchDescription(
+        key="planner_evening_floor",
+        name="Planner Evening Floor",
+        icon="mdi:weather-sunset-down",
+        option_key=OPT_PLANNER_EVENING_FLOOR,
+        option_default=DEFAULT_PLANNER_EVENING_FLOOR,
+    ),
+]
 
 
 async def async_setup_entry(
