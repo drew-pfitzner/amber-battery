@@ -203,7 +203,10 @@ def build_slots(
 
     slots: list[Slot] = []
     for key in sorted(k for k in imp if k in exp):
-        start = max(key, now)
+        # The first slot always starts at `now`: Amber's forecast begins at
+        # the *next* 5-minute interval, so without this the minutes until
+        # then belong to no slot and there is no action for "now".
+        start = now if not slots else key
         end = key + timedelta(minutes=SLOT_MINUTES)
         if end <= start:
             continue

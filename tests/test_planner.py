@@ -125,6 +125,12 @@ def test_live_price_overrides_first_slot():
                           live_import=1.2, live_feed_in=0.9)
     assert slots[0].exp == 0.9 and slots[0].imp == 1.2
     assert abs(slots[0].hours - 20 / 60) < 1e-9
+    # Forecast starting a few minutes after now: the first slot still covers now.
+    later = P.build_slots(amber(imp, start=START + timedelta(minutes=30)),
+                          amber(exp, start=START + timedelta(minutes=30)),
+                          START + timedelta(minutes=27),
+                          pv_kw_at=lambda t: 0.0, load_kwh_at=lambda t: 0.5)
+    assert later[0].start == START + timedelta(minutes=27)
 
 
 if __name__ == "__main__":
