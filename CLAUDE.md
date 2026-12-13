@@ -54,7 +54,9 @@ mode whose trigger is true wins and is the only one to write controls that cycle
 | 1 | **FAILSAFE** | Any Sigen critical entity unavailable ≥2 polls OR HA switch off → Maximum Self Consumption + 12/12 limits |
 | 1½ | **SPIKE_MISSION** | `input_boolean.spike_exporting` on → Sentinel **yields** (writes nothing). The HA automation `automation.spike_mission_controller` sets that flag only while it is actually exporting; an armed mission waiting for the price leaves Sentinel running |
 | 2 | **OUTAGE_PREP** | Registered outage within prep window → charge to target SOC |
+| 3 | **PLAN_CHARGE** | Planner buying (replaces GRID_CHARGE while `Enable Planner Charging` is on): cautious plan says CHARGE now and live import ≤ its `buy_max`. See `PLANNER.md` |
 | 3 | **GRID_CHARGE** | Two-peak charger: detects the next **price-peak onset** from the Amber forecast and charges to a **learned** seasonal target (evening) / adaptive overnight cap (morning) in the cheapest window before it; forces if time-pressed |
+| 3½ | **PLAN_EXPORT** | Planner selling: predicted plan says EXPORT now and live feed-in ≥ its `sell_min`; battery exports stop at the floor (min reserve / evening floor) |
 | 4 | **MORNING_EXPORT** | Morning window + Amber feed-in ≥ min price + SOC above the learned sell-down floor → Command Discharging (PV First), export capped at the configured rate |
 | 5 | **REBALANCE** | SOC diff > threshold → discharge higher, charge lower at matched rate |
 | 6 | **SOLAR_CURTAIL** | Amber feed-in price < threshold (default $0.01) + solar producing → export limit 0 kW |
@@ -162,6 +164,19 @@ read-only `sensor.…learned_{morning,daytime,evening}_load` and `…learning_da
 - **Sigen PV:** `sensor.sigen_plant_pv_power`, `sensor.sigen_plant_2_pv_power` (hardcoded, not configurable)
 
 ## Build Status
+
+### Forecast planner — 2026-12-14 (DEPLOYED in shadow, branch `feature/planner`)
+Design + rollout: `PLANNER.md`. Plans charge / self / export per half-hour over the
+Amber forecast for the most money in minus money out; acts only when its switches
+are on. Learner gained a half-hour load profile (`slot_profile`).
+- [x] `planner.py` + 8 offline tests (`tests/test_planner.py`); coordinator harness
+  run on 2026-12-14's real forecasts (export at 14 kW when the spike arrives, none
+  when it fizzles, solar-only sale at the evening floor).
+- [x] Deployed 07:58 + fix 08:01 (live files verified identical to
+  `fix/grid-status-on-grid` first; backup in session scratchpad). Backfill run.
+  First live plan: gain **$8.41** vs self-consumption.
+- [ ] Shadow week → `Enable Planner Export` → `Enable Planner Charging` →
+  evening floor off.
 
 ### Self-Running Optimisation — Stages 1–4 (BUILT, NOT DEPLOYED — 2026-07-27)
 Branch `feature/self-running-optimisation`; design in `OPTIMISATION_PLAN.md`.

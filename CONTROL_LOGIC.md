@@ -48,6 +48,11 @@ steady state issues **zero** Modbus writes.
 
 ---
 
+> **2026-12-14:** a forecast planner (`PLANNER.md`) adds PLAN_CHARGE (priority 3,
+> replaces GRID_CHARGE while on) and PLAN_EXPORT (3½, above MORNING_EXPORT). Both
+> are off by default; the planner runs in shadow and the tree below is unchanged
+> until they are switched on.
+
 ## 2. The decision tree
 
 Every 30 s the coordinator evaluates a fixed **priority stack** — first mode whose
