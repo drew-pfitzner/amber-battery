@@ -9,9 +9,12 @@
 
 ## Net Metering
 
-Both phases feed one meter — meter sees **net** of both phases. During rebalancing (Battery A exports, Battery B imports at equal rates), meter net ≈ 0, so no Amber charge. Only cost is round-trip efficiency loss.
-
-**Verification pending:** Contact Metering Coordinator (from Amber bill, not Essential directly) to confirm net metering across phases.
+**Treat as NOT net metered (Drew, 2026-12-17).** Each phase is billed on its own:
+a kWh bought on one phase is never cancelled by a kWh sold on the other. So
+rebalancing costs a buy at import price plus a sale at feed-in (it ran
+$0.30–2.20/day, 10–14 Dec), and each plant + phase must be planned as its own
+system. See `PHASE_PLANNER.md`. (The old note assumed the meter netted both
+phases; that was never verified.)
 
 ## Home Assistant Integration
 

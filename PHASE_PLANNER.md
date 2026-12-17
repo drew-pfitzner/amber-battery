@@ -1,0 +1,76 @@
+# Per-phase planner (plan 3)
+
+_Drafted 2026-12-17. Supersedes the pooled planner in `PLANNER.md` and REBALANCE._
+
+## Why
+
+**Assume no net metering.** Each phase is billed on its own: a kWh bought on
+phase 1 is never cancelled by a kWh sold on phase 2. So each plant + its phase is
+its own system: own pack, own load, own solar.
+
+The pooled planner treats both as one 49 kWh pack. Two costs come from that:
+
+- **Stranded energy.** Plant 1 hits its 10% floor overnight while plant 2 still
+  holds energy the plan counted on (16→17 Dec: ~2.2 kWh bought at ~27c).
+- **Rebalancing.** Moving energy between packs is a phase-1 buy at ~27c plus a
+  phase-2 sale at ~10c. It cost $0.30–2.20/day while on (10–14 Dec) and is ~$0.10/day off.
+
+## The two phases are different (14-day averages)
+
+| | Plant 1 (.82) | Plant 2 (.79) |
+|---|---|---|
+| Daily load | 39 kWh | 32 kWh |
+| Share of overnight load | ~65% | ~35% |
+| Solar | 59 kWh, **comes on late, hangs on late** (89% of site PV at 19:00) | 59 kWh, **comes on early, drops off early** (93% at 06:00) |
+| Notable | evening 19:00–23:00 load ~2× plant 2 | ~5.6 kW load at 11:00 |
+
+So plant 1 needs more stored energy for the night, and it starts refilling later in
+the morning. Plant 2 can sell harder in the evening and refills first.
+
+## Design
+
+Run the existing `planner.solve()` **once per plant**, with shared prices and
+everything else per plant. The solver itself barely changes.
+
+| Input | Per plant |
+|---|---|
+| Pack | 24.5 kWh, its own SOC, its own backup reserve |
+| Load | its own learned half-hour profile (`consumed_power` of that plant) |
+| Solar | Solcast site total × that plant's **learned share for each half-hour** (from 14 days of its `pv_power`). This captures the east/west timing without needing two Solcast sites |
+| Limits | export ceiling, grid charge rate and charge/discharge rate split per plant (~7 kW export each) |
+| Evening floor | its own learned evening load |
+
+**Adaptive over time.** Both profiles learn continuously, never set by hand:
+
+- Load and PV share are rolling, **recency-weighted** per-half-hour averages
+  (recent days count more), updated at each day's rollover, so they track the
+  seasons (sunrise/sunset drift, summer AC vs winter heating) and habit changes.
+- PV share is learned only from half-hours with real sun, and ignores curtailed
+  or export-limited periods (SOLAR_CURTAIL / zero export limit), so throttled
+  output doesn't teach it a wrong share.
+- Missing days (outages, restarts) are skipped, not zeroed.
+- Visible: per-plant learned load and PV-share attributes, so drift can be checked.
+
+Each plant then acts on **its own** plan: plant 2 can be EXPORT while plant 1 is
+SELF. Gates (`sell_min`, `buy_max`) are per plant.
+
+## Steps
+
+1. **Learning.** Per-plant half-hour load profiles and per-plant PV-share profiles,
+   with backfill from the recorder. Offline tests. No behaviour change.
+2. **Planner.** Build slots per plant, run two solves (+ two cautious solves). Offline
+   tests on real Dec forecasts: neither pack should plan an overnight import that
+   the other pack's energy was supposed to cover. Shadow sensors per plant.
+3. **Dispatch.** PLAN_EXPORT / PLAN_CHARGE write per plant (mode + limits). Retire
+   REBALANCE and the SOC-equalising export split (`4235f85`). Fix the daily
+   cost/energy sensors to sum **per-phase** import and export, not the net (the
+   net flatters the bill by up to ~$2/day on cross-phase days).
+4. **Deploy in shadow → turn on.** One shadow day comparing the two plans with what
+   happened, then switch per-plant dispatch on. MORNING_EXPORT and GRID_CHARGE can
+   go once trusted.
+
+## Open
+
+- The stated basis is "no net metering". If Amber's metering ever turns out to
+  net the phases, this design still works (it's just conservative).
+- Solcast: confirm it's one site (both arrays) rather than two.
