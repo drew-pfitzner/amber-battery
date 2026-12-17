@@ -14,9 +14,6 @@ from homeassistant.const import PERCENTAGE, UnitOfPower, UnitOfEnergy
 
 from .const import (
     DOMAIN,
-    OPT_REBALANCE_START_THRESHOLD,
-    OPT_REBALANCE_STOP_THRESHOLD,
-    OPT_REBALANCE_TRANSFER_RATE,
     OPT_SOLAR_CURTAIL_PRICE_THRESHOLD,
     OPT_GRID_CHARGE_RATE_KW,
     OPT_GRID_CHARGE_HYSTERESIS_SOC,
@@ -33,9 +30,6 @@ from .const import (
     DEFAULT_MORNING_EXPORT_MIN_PRICE,
     DEFAULT_MORNING_EXPORT_RATE_KW,
     DEFAULT_MORNING_EXPORT_TAKEOVER_HOUR,
-    DEFAULT_REBALANCE_START_THRESHOLD,
-    DEFAULT_REBALANCE_STOP_THRESHOLD,
-    DEFAULT_REBALANCE_TRANSFER_RATE,
     DEFAULT_SOLAR_CURTAIL_PRICE_THRESHOLD,
     DEFAULT_GRID_CHARGE_RATE_KW,
     DEFAULT_GRID_CHARGE_HYSTERESIS_SOC,
@@ -174,41 +168,6 @@ NUMBER_DESCRIPTIONS = [
         entity_registry_enabled_default=False,
         option_key=OPT_SOLAR_CURTAIL_PRICE_THRESHOLD,
     ),
-    SentinelNumberDescription(
-        key="rebalance_start_threshold",
-        name="Rebalance Start Threshold",
-        icon="mdi:scale-balance",
-        native_min_value=1.0,
-        native_max_value=50.0,
-        native_step=1.0,
-        native_unit_of_measurement=PERCENTAGE,
-        mode=NumberMode.BOX,
-        entity_registry_enabled_default=False,
-        option_key=OPT_REBALANCE_START_THRESHOLD,
-    ),
-    SentinelNumberDescription(
-        key="rebalance_stop_threshold",
-        name="Rebalance Stop Threshold",
-        icon="mdi:scale-balance",
-        native_min_value=1.0,
-        native_max_value=20.0,
-        native_step=1.0,
-        native_unit_of_measurement=PERCENTAGE,
-        mode=NumberMode.BOX,
-        entity_registry_enabled_default=False,
-        option_key=OPT_REBALANCE_STOP_THRESHOLD,
-    ),
-    SentinelNumberDescription(
-        key="rebalance_transfer_rate",
-        name="Rebalance Transfer Rate",
-        icon="mdi:speedometer",
-        native_min_value=0.5,
-        native_max_value=7.0,
-        native_step=0.5,
-        native_unit_of_measurement=UnitOfPower.KILO_WATT,
-        entity_registry_enabled_default=False,
-        option_key=OPT_REBALANCE_TRANSFER_RATE,
-    ),
 ]
 
 
@@ -244,9 +203,6 @@ class SentinelNumber(CoordinatorEntity, NumberEntity):
         self._attr_device_info = coordinator.device_info
 
     _DEFAULTS = {
-        OPT_REBALANCE_START_THRESHOLD: DEFAULT_REBALANCE_START_THRESHOLD,
-        OPT_REBALANCE_STOP_THRESHOLD: DEFAULT_REBALANCE_STOP_THRESHOLD,
-        OPT_REBALANCE_TRANSFER_RATE: DEFAULT_REBALANCE_TRANSFER_RATE,
         OPT_SOLAR_CURTAIL_PRICE_THRESHOLD: DEFAULT_SOLAR_CURTAIL_PRICE_THRESHOLD,
         OPT_GRID_CHARGE_RATE_KW: DEFAULT_GRID_CHARGE_RATE_KW,
         OPT_GRID_CHARGE_HYSTERESIS_SOC: DEFAULT_GRID_CHARGE_HYSTERESIS_SOC,

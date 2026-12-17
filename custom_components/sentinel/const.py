@@ -15,7 +15,6 @@ MODE_FAILSAFE = "FAILSAFE"
 MODE_SPIKE_MISSION = "SPIKE_MISSION"
 MODE_OUTAGE_PREP = "OUTAGE_PREP"
 MODE_GRID_CHARGE = "GRID_CHARGE"
-MODE_REBALANCE = "REBALANCE"
 MODE_MORNING_EXPORT = "MORNING_EXPORT"
 MODE_PLAN_CHARGE = "PLAN_CHARGE"
 MODE_PLAN_EXPORT = "PLAN_EXPORT"
@@ -87,6 +86,9 @@ OPT_MORNING_EXPORT_TAKEOVER_HOUR = "morning_export_takeover_hour"
 OPT_PLANNER_WEAR_COST = "planner_wear_cost"
 OPT_PLANNER_EXPORT_KW = "planner_export_kw"
 OPT_PLANNER_EVENING_FLOOR = "planner_evening_floor"
+# Per-phase planning: each plant charges / exports on its own plan (no net
+# metering — each plant + phase is its own system). Off = pooled plan.
+OPT_PHASE_PLANNING = "phase_planning"
 
 # Options keys — outage prep
 OPT_OUTAGE_DATE = "outage_date"               # ISO date string (YYYY-MM-DD) or ""
@@ -284,6 +286,7 @@ AMBER_FORECAST_CACHE_S = 300
 DEFAULT_PLANNER_WEAR_COST = 0.03     # $ per kWh taken out of the pack
 DEFAULT_PLANNER_EXPORT_KW = 14.0     # export ceiling, both plants (~7 kW each)
 DEFAULT_PLANNER_EVENING_FLOOR = True  # hard evening cover on until trusted
+DEFAULT_PHASE_PLANNING = False       # shadow until switched on
 PLANNER_EFFICIENCY = 0.95            # each way (~90 % round trip)
 PLANNER_BATT_CHARGE_KW = 20.0        # most the packs take (~10 kW each)
 PLANNER_BATT_DISCHARGE_KW = 24.0     # 12 kW inverter each

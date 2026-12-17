@@ -92,15 +92,9 @@
     "binary_sensor": {
       "sentinel_failsafe_active": {
         "name": "Failsafe Active"
-      },
-      "sentinel_rebalancing_active": {
-        "name": "Rebalancing Active"
       }
     },
     "switch": {
-      "sentinel_rebalance_enabled": {
-        "name": "Enable Rebalancing"
-      },
       "sentinel_grid_charge_enabled": {
         "name": "Enable Grid Charging"
       },
@@ -108,16 +102,6 @@
         "name": "Enable Outage Prep"
       }
     },
-    "number": {
-      "sentinel_rebalance_start_threshold": {
-        "name": "Rebalance Start Threshold"
-      },
-      "sentinel_rebalance_stop_threshold": {
-        "name": "Rebalance Stop Threshold"
-      },
-      "sentinel_rebalance_transfer_rate": {
-        "name": "Rebalance Transfer Rate"
-      }
-    }
+    "number": {}
   }
 }

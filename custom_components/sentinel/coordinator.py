@@ -20,7 +20,6 @@ from .const import (
     MODE_SPIKE_MISSION,
     MODE_OUTAGE_PREP,
     MODE_GRID_CHARGE,
-    MODE_REBALANCE,
     MODE_MORNING_EXPORT,
     MODE_SOLAR_CURTAIL,
     MODE_SELF_CONSUMPTION,
@@ -40,14 +39,8 @@ from .const import (
     CONF_BACKUP_SOC_2,
     CONF_EXPORT_POWER_2,
     CONF_IMPORT_POWER_2,
-    OPT_REBALANCE_START_THRESHOLD,
-    OPT_REBALANCE_STOP_THRESHOLD,
-    OPT_REBALANCE_TRANSFER_RATE,
     OPT_SOLAR_CURTAIL_PRICE_THRESHOLD,
     DEFAULT_SOLAR_CURTAIL_PRICE_THRESHOLD,
-    DEFAULT_REBALANCE_START_THRESHOLD,
-    DEFAULT_REBALANCE_STOP_THRESHOLD,
-    DEFAULT_REBALANCE_TRANSFER_RATE,
     DEFAULT_MAX_GRID_LIMIT,
     DEFAULT_MAX_CHARGE_SOC,
     DEFAULT_BACKUP_BUFFER,
@@ -136,6 +129,8 @@ from .const import (
     PLANNER_PLAN_ATTR_SLOTS,
     PLANT_EXPORT_CEILING_KW,
     PLANT_STEP_PCT,
+    OPT_PHASE_PLANNING,
+    DEFAULT_PHASE_PLANNING,
     GRID_CONNECTION_BY_PLANT,
 )
 from .learning import (
@@ -177,7 +172,6 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
 
         # Mode enable flags — stored in memory, persisted to options
         self._mode_enabled = {
-            MODE_REBALANCE: config_entry.options.get("rebalance_enabled", False),
             MODE_SOLAR_CURTAIL: config_entry.options.get("solar_curtail_enabled", False),
             MODE_GRID_CHARGE: config_entry.options.get("grid_charge_enabled", False),
             MODE_OUTAGE_PREP: config_entry.options.get("outage_prep_enabled", False),
@@ -252,18 +246,6 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
         data = self.config_entry.data
         options = self.config_entry.options
         self._opts = {
-            OPT_REBALANCE_START_THRESHOLD: options.get(
-                OPT_REBALANCE_START_THRESHOLD,
-                data.get(OPT_REBALANCE_START_THRESHOLD, DEFAULT_REBALANCE_START_THRESHOLD),
-            ),
-            OPT_REBALANCE_STOP_THRESHOLD: options.get(
-                OPT_REBALANCE_STOP_THRESHOLD,
-                data.get(OPT_REBALANCE_STOP_THRESHOLD, DEFAULT_REBALANCE_STOP_THRESHOLD),
-            ),
-            OPT_REBALANCE_TRANSFER_RATE: options.get(
-                OPT_REBALANCE_TRANSFER_RATE,
-                data.get(OPT_REBALANCE_TRANSFER_RATE, DEFAULT_REBALANCE_TRANSFER_RATE),
-            ),
             OPT_SOLAR_CURTAIL_PRICE_THRESHOLD: options.get(
                 OPT_SOLAR_CURTAIL_PRICE_THRESHOLD, DEFAULT_SOLAR_CURTAIL_PRICE_THRESHOLD,
             ),
@@ -296,6 +278,9 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
             ),
             OPT_PLANNER_EVENING_FLOOR: options.get(
                 OPT_PLANNER_EVENING_FLOOR, DEFAULT_PLANNER_EVENING_FLOOR,
+            ),
+            OPT_PHASE_PLANNING: options.get(
+                OPT_PHASE_PLANNING, DEFAULT_PHASE_PLANNING,
             ),
             OPT_OUTAGE_DATE: options.get(OPT_OUTAGE_DATE, ""),
             OPT_OUTAGE_TARGET_SOC: options.get(
@@ -398,6 +383,12 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
                     await self._async_update_plan(mean_soc)
                     self._evaluate_plan(mean_soc)
                     self._evaluate_plant_plans()
+                    if self._opts[OPT_PHASE_PLANNING]:
+                        # Per-phase: PLAN_* run while either plant's own plan
+                        # says so; each plant is then driven on its own.
+                        acts = [d["action"] for d in self._plant_decisions]
+                        self._plan_charge_active = plan_mod.ACTION_CHARGE in acts
+                        self._plan_export_active = plan_mod.ACTION_EXPORT in acts
                 except Exception as err:  # noqa: BLE001
                     _LOGGER.warning("Planner step failed: %s", err)
                     self._plan_status = "error"
@@ -449,15 +440,15 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
                 # next required_hours is sized off measured kW, not nameplate.
                 self._record_charge_rate_sample(mean_soc)
 
-            # Calculate net grid power using signed grid_active_power sensors
-            # These are per-plant signed values (positive = import, negative = export).
-            # Summing across both phases gives the true net as seen by the meter,
-            # so rebalancing (one imports, one exports equally) nets to ~0.
+            # Grid power per phase from the signed grid_active_power sensors
+            # (positive = import, negative = export). There is NO net metering:
+            # each phase is billed on its own, so one phase importing while the
+            # other exports is paid import AND credited feed-in. Import and
+            # export are therefore summed per phase, never netted.
             gap_1 = self._get_state_float(GRID_ACTIVE_POWER_1) or 0
             gap_2 = self._get_state_float(GRID_ACTIVE_POWER_2) or 0
-            net_grid = gap_1 + gap_2
-            net_grid_import = max(0, net_grid)
-            net_grid_export = max(0, -net_grid)
+            net_grid_import = max(0, gap_1) + max(0, gap_2)
+            net_grid_export = max(0, -gap_1) + max(0, -gap_2)
             net_grid_power = net_grid_export - net_grid_import
 
             soc_diff = abs((soc_1 or 0) - (soc_2 or 0))
@@ -495,7 +486,7 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
                 "net_battery_discharge": net_battery_discharge,
                 "net_battery_charge": net_battery_charge,
                 "active_mode": self._current_mode,
-                "rebalancing_active": self._current_mode == MODE_REBALANCE,
+                "phase_planning": bool(self._opts[OPT_PHASE_PLANNING]),
                 "solar_curtail_active": self._current_mode == MODE_SOLAR_CURTAIL,
                 "failsafe_active": self._current_mode == MODE_FAILSAFE,
                 "grid_charging_active": self._current_mode in (
@@ -583,16 +574,10 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
             if self._plan_export_active:
                 return MODE_PLAN_EXPORT
 
-        # Priority 4: MORNING_EXPORT — outranks REBALANCE so the two packs aren't
-        # shuffling energy between themselves while we are trying to sell it.
+        # Priority 4: MORNING_EXPORT
         if self.is_mode_enabled(MODE_MORNING_EXPORT):
             if self._check_morning_export_conditions(mean_soc):
                 return MODE_MORNING_EXPORT
-
-        # Priority 5: REBALANCE
-        if self.is_mode_enabled(MODE_REBALANCE):
-            if self._check_rebalance_conditions(soc_1, soc_2, backup_soc_1, backup_soc_2):
-                return MODE_REBALANCE
 
         # Priority 6: SOLAR_CURTAIL
         if self.is_mode_enabled(MODE_SOLAR_CURTAIL):
@@ -624,57 +609,6 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
 
         return True
 
-    def _check_rebalance_conditions(
-        self,
-        soc_1: float,
-        soc_2: float,
-        backup_soc_1: float,
-        backup_soc_2: float,
-    ) -> bool:
-        """Check if REBALANCE conditions are met."""
-        # Don't rebalance while actively grid-charging (or prepping for an
-        # outage). Charging drives the two packs apart, so letting REBALANCE fire
-        # in the same window makes them fight — one charges from grid while the
-        # other discharges to it. Grid charge already outranks REBALANCE; this
-        # also blocks it in any cycle where charging is engaged.
-        if (
-            self._grid_charge_active or self._outage_prep_active
-            or self._plan_charge_active
-        ):
-            return False
-
-        # Require grid connection on both plants
-        if not self._is_grid_connected():
-            return False
-
-        soc_diff = abs(soc_1 - soc_2)
-
-        # Use stop threshold if already rebalancing, start threshold otherwise
-        if self._current_mode == MODE_REBALANCE:
-            threshold = self._opts[OPT_REBALANCE_STOP_THRESHOLD]
-        else:
-            threshold = self._opts[OPT_REBALANCE_START_THRESHOLD]
-
-        if soc_diff <= threshold:
-            return False
-
-        # Determine which plant would discharge
-        if soc_1 >= soc_2:
-            discharge_soc, discharge_backup = soc_1, backup_soc_1
-            charge_soc = soc_2
-        else:
-            discharge_soc, discharge_backup = soc_2, backup_soc_2
-            charge_soc = soc_1
-
-        # Discharge plant must have headroom above backup SOC
-        if discharge_soc <= (discharge_backup + DEFAULT_BACKUP_BUFFER):
-            return False
-
-        # Charge plant must not be full
-        if charge_soc >= DEFAULT_MAX_CHARGE_SOC:
-            return False
-
-        return True
 
     async def _async_fetch_amber_forecasts(
         self, channel: str = "general",
@@ -2238,8 +2172,6 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
             await self._async_apply_failsafe()
         elif mode == MODE_SPIKE_MISSION:
             return  # the spike mission controller owns the plants
-        elif mode == MODE_REBALANCE:
-            await self._async_apply_rebalance()
         elif mode == MODE_SOLAR_CURTAIL:
             await self._async_apply_solar_curtail()
         elif mode == MODE_GRID_CHARGE:
@@ -2248,6 +2180,8 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
             await self._async_apply_grid_charge()
         elif mode == MODE_MORNING_EXPORT:
             await self._async_apply_morning_export()
+        elif mode in (MODE_PLAN_CHARGE, MODE_PLAN_EXPORT) and self._opts[OPT_PHASE_PLANNING]:
+            await self._async_apply_plant_plans()
         elif mode == MODE_PLAN_CHARGE:
             await self._async_apply_grid_charge(self._plan_rate_kw)
         elif mode == MODE_PLAN_EXPORT:
@@ -2262,33 +2196,6 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
         await self._set_both_mode(MODE_MAXIMUM_SELF_CONSUMPTION)
         await self._restore_all_grid_limits()
 
-    async def _async_apply_rebalance(self) -> None:
-        """REBALANCE: discharge higher SOC battery, charge lower."""
-        config = self.config_entry.data
-        soc_1 = self._get_state_float(config[CONF_SOC_1])
-        soc_2 = self._get_state_float(config[CONF_SOC_2])
-
-        if soc_1 is None or soc_2 is None:
-            return
-
-        transfer_rate = self._opts[OPT_REBALANCE_TRANSFER_RATE]
-
-        if soc_1 >= soc_2:
-            # Plant 1 discharges, Plant 2 charges
-            await self._call_service_set_mode(config[CONF_MODE_1], MODE_COMMAND_DISCHARGING_PV_FIRST)
-            await self._call_service_set_mode(config[CONF_MODE_2], MODE_COMMAND_CHARGING_PV_FIRST)
-            await self._call_service_set_limit(config[CONF_EXPORT_LIMIT_1], transfer_rate)
-            await self._call_service_set_limit(config[CONF_IMPORT_LIMIT_2], transfer_rate)
-            await self._call_service_set_limit(config[CONF_IMPORT_LIMIT_1], 0)
-            await self._call_service_set_limit(config[CONF_EXPORT_LIMIT_2], 0)
-        else:
-            # Plant 2 discharges, Plant 1 charges
-            await self._call_service_set_mode(config[CONF_MODE_2], MODE_COMMAND_DISCHARGING_PV_FIRST)
-            await self._call_service_set_mode(config[CONF_MODE_1], MODE_COMMAND_CHARGING_PV_FIRST)
-            await self._call_service_set_limit(config[CONF_EXPORT_LIMIT_2], transfer_rate)
-            await self._call_service_set_limit(config[CONF_IMPORT_LIMIT_1], transfer_rate)
-            await self._call_service_set_limit(config[CONF_IMPORT_LIMIT_2], 0)
-            await self._call_service_set_limit(config[CONF_EXPORT_LIMIT_1], 0)
 
     async def _async_apply_solar_curtail(self) -> None:
         """SOLAR_CURTAIL: block grid export while keeping self-consumption."""
@@ -2341,15 +2248,10 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
         await self._call_service_set_limit(config[CONF_EXPORT_LIMIT_2], DEFAULT_MAX_GRID_LIMIT)
 
     async def _async_apply_morning_export(self, rate_kw: float | None = None) -> None:
-        """MORNING_EXPORT: both packs Command Discharging (PV First), export capped
-        at the configured rate.
-
-        Rebalance-by-export: while the packs differ by more than the rebalance
-        stop threshold (3%), only the *higher*-SOC pack exports; the lower pack
-        sits at export 0 and just covers its own phase's load. Once they're
-        within the threshold both packs share the rate evenly. Selling therefore
-        brings the packs together without REBALANCE running. Cost: while one
-        pack sells alone, the total rate is that pack's own cap (~7 kW).
+        """MORNING_EXPORT (and pooled PLAN_EXPORT): both packs Command Discharging
+        (PV First), the rate shared evenly. (The SOC-equalising split of 4235f85
+        is retired: with no net metering each pack is its own system; the
+        per-phase planner decides each pack's sale on its own plan.)
 
         Import limits are left at full: the floor is what keeps us off the grid,
         and clamping import to 0 would only turn an unexpected load spike into a
@@ -2357,31 +2259,47 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
         """
         config = self.config_entry.data
         export_rate_kw = rate_kw or self._opts[OPT_MORNING_EXPORT_RATE_KW]
-
-        soc_1 = self._get_state_float(config[CONF_SOC_1])
-        soc_2 = self._get_state_float(config[CONF_SOC_2])
-
-        if soc_1 is None or soc_2 is None:
-            per_plant = min(export_rate_kw / 2, DEFAULT_MAX_GRID_LIMIT)
-            rate_1 = rate_2 = per_plant
-        else:
-            soc_diff = abs(soc_1 - soc_2)
-            if soc_diff <= self._opts[OPT_REBALANCE_STOP_THRESHOLD]:
-                rate_1 = rate_2 = min(export_rate_kw / 2, DEFAULT_MAX_GRID_LIMIT)
-            elif soc_1 > soc_2:
-                rate_1, rate_2 = min(export_rate_kw, DEFAULT_MAX_GRID_LIMIT), 0.0
-            else:
-                rate_1, rate_2 = 0.0, min(export_rate_kw, DEFAULT_MAX_GRID_LIMIT)
-            _LOGGER.debug(
-                "EXPORT split: SOC %.1f%%/%.1f%% → plant1 %.2fkW plant2 %.2fkW",
-                soc_1, soc_2, rate_1, rate_2,
-            )
-
+        per_plant = min(export_rate_kw / 2, DEFAULT_MAX_GRID_LIMIT)
+        await self._call_service_set_limit(config[CONF_EXPORT_LIMIT_1], per_plant)
+        await self._call_service_set_limit(config[CONF_EXPORT_LIMIT_2], per_plant)
         await self._set_both_mode(MODE_COMMAND_DISCHARGING_PV_FIRST)
-        await self._call_service_set_limit(config[CONF_EXPORT_LIMIT_1], rate_1)
-        await self._call_service_set_limit(config[CONF_EXPORT_LIMIT_2], rate_2)
         await self._call_service_set_limit(config[CONF_IMPORT_LIMIT_1], DEFAULT_MAX_GRID_LIMIT)
         await self._call_service_set_limit(config[CONF_IMPORT_LIMIT_2], DEFAULT_MAX_GRID_LIMIT)
+
+    async def _async_apply_plant_plans(self) -> None:
+        """Per-phase PLAN_CHARGE / PLAN_EXPORT: each plant on its own decision.
+
+        CHARGE (if Planner Charging is on) → Command Charging at that plant's
+        rate; EXPORT (if Planner Export is on) → Command Discharging, export
+        capped at that plant's rate; otherwise that plant self-consumes (export
+        0 while Solar Curtail would be active). Limits are written before a
+        command mode so a pack never starts at a stale 12 kW."""
+        config = self.config_entry.data
+        curtail = (
+            self.is_mode_enabled(MODE_SOLAR_CURTAIL)
+            and self._check_solar_curtail_conditions()
+        )
+        keys = (
+            (CONF_MODE_1, CONF_IMPORT_LIMIT_1, CONF_EXPORT_LIMIT_1),
+            (CONF_MODE_2, CONF_IMPORT_LIMIT_2, CONF_EXPORT_LIMIT_2),
+        )
+        for k, decision in enumerate(self._plant_decisions):
+            mode_e, imp_e, exp_e = (config[x] for x in keys[k])
+            action, rate = decision["action"], decision["rate_kw"]
+            if action == plan_mod.ACTION_CHARGE and self.is_mode_enabled(MODE_PLAN_CHARGE):
+                await self._call_service_set_limit(imp_e, min(rate, DEFAULT_MAX_GRID_LIMIT))
+                await self._call_service_set_limit(exp_e, DEFAULT_MAX_GRID_LIMIT)
+                await self._call_service_set_mode(mode_e, MODE_COMMAND_CHARGING_PV_FIRST)
+            elif action == plan_mod.ACTION_EXPORT and self.is_mode_enabled(MODE_PLAN_EXPORT):
+                await self._call_service_set_limit(exp_e, min(rate, DEFAULT_MAX_GRID_LIMIT))
+                await self._call_service_set_limit(imp_e, DEFAULT_MAX_GRID_LIMIT)
+                await self._call_service_set_mode(mode_e, MODE_COMMAND_DISCHARGING_PV_FIRST)
+            else:
+                await self._call_service_set_mode(mode_e, MODE_MAXIMUM_SELF_CONSUMPTION)
+                await self._call_service_set_limit(imp_e, DEFAULT_MAX_GRID_LIMIT)
+                await self._call_service_set_limit(
+                    exp_e, 0 if curtail else DEFAULT_MAX_GRID_LIMIT,
+                )
 
     async def _async_apply_self_consumption(self) -> None:
         """SELF_CONSUMPTION: both batteries to normal mode, restore limits."""

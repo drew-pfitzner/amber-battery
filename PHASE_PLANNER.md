@@ -97,3 +97,14 @@ SELF. Gates (`sell_min`, `buy_max`) are per plant.
   other pack was to cover; on the 16th plant 1 imported 4.7 kWh for real, the
   per-plant plan < 1 kWh. Per-plant ≥ pooled on money both nights ($20.23 vs
   $18.94, $19.24 vs $18.76).
+- [x] **3. Dispatch** — switch `Per-phase planning` (option `phase_planning`,
+  default off). On: PLAN_CHARGE / PLAN_EXPORT run while either plant's own
+  decision says so, and `_async_apply_plant_plans` writes each plant its own
+  mode + limits (limits before a command mode); a plant with nothing to do
+  self-consumes (export 0 if Solar Curtail would be on). Each plant's sell_min /
+  buy_max / floor gate its own decision. `Enable Planner Charging` / `Export`
+  still gate each side. Off: the pooled path, now with an even export split.
+  REBALANCE (mode, switch, numbers, binary sensor) and 4235f85's split are gone;
+  the old rebalance options stay in the config flow, unused. Daily grid
+  import/export = per-phase sums. Tests `tests/test_phase_dispatch.py`
+  (stubbed HA, synthetic data).

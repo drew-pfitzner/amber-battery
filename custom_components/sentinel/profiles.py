@@ -70,7 +70,7 @@ def is_limited(
     """Whether a plant's solar may have been curtailed at this moment: its pack
     is (nearly) full, so surplus solar can only go to the grid, and the grid
     path is capped — by an export limit set below full (SOLAR_CURTAIL, a
-    planned export rate, REBALANCE's 0 kW leg) or by the DNSP export ceiling."""
+    planned export rate) or by the DNSP export ceiling."""
     if soc is None or soc < FULL_SOC:
         return False
     if export_limit_kw is not None and export_limit_kw < full_limit_kw - LIMIT_TOLERANCE_KW:

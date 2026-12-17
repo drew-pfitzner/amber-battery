@@ -61,7 +61,7 @@ mode whose trigger is true wins and is the only one to write controls that cycle
 | 3 | **GRID_CHARGE** | Two-peak charger: detects the next **price-peak onset** from the Amber forecast and charges to a **learned** seasonal target (evening) / adaptive overnight cap (morning) in the cheapest window before it; forces if time-pressed |
 | 3½ | **PLAN_EXPORT** | Planner selling: predicted plan says EXPORT now and live feed-in ≥ its `sell_min`; battery exports stop at the floor (min reserve / evening floor) |
 | 4 | **MORNING_EXPORT** | Morning window + Amber feed-in ≥ min price + SOC above the learned sell-down floor → Command Discharging (PV First), export capped at the configured rate |
-| 5 | **REBALANCE** | SOC diff > threshold → discharge higher, charge lower at matched rate |
+| — | ~~REBALANCE~~ | Retired 2026-12-17 (no net metering: moving energy between packs buys at import and sells at feed-in). With `Per-phase planning` on, PLAN_CHARGE / PLAN_EXPORT drive each plant on its own plan |
 | 6 | **SOLAR_CURTAIL** | Amber feed-in price < threshold (default $0.01) + solar producing → export limit 0 kW |
 | 7 | **SELF_CONSUMPTION** | Always valid → Maximum Self Consumption |
 
@@ -122,11 +122,8 @@ mode whose trigger is true wins and is the only one to write controls that cycle
   GRID_CHARGE/OUTAGE_PREP is active *or still holding a latch* — between top-ups
   the hold reads inactive, and without that guard it would sell off the charge
   bought for the morning peak. See `CONTROL_LOGIC.md §4b`.
-- Rebalance uses hysteresis: start threshold (default **10%**) vs stop (3%); PV
-  First modes for both legs; requires grid connection on both plants; suppressed
-  while GRID_CHARGE/OUTAGE_PREP active
 - Solar curtail sets export limit to 0 kW when Amber feed-in price < threshold
-- Daily energy sensors use signed `grid_active_power` (net across both phases), NOT per-plant `grid_import_power`/`grid_export_power` which double-count during rebalancing
+- Daily energy sensors use signed `grid_active_power` **per phase**: import = Σ max(0, gap), export = Σ max(0, −gap). Never net the phases — there is no net metering (changed 2026-12-17)
 - Battery sensors use `battery_power` from both plants (already in kW); Sigen sign convention is positive = charging, negative = discharging — coordinator negates so `net_battery_power` follows positive = discharging
 - **NEVER touch** `switch.sigen_plant_plant_power` or `switch.sigen_plant_2_plant_power` — these control whether plants output power at all
 
@@ -172,8 +169,9 @@ read-only `sensor.…learned_{morning,daytime,evening}_load` and `…learning_da
 Plan + status: `PHASE_PLANNER.md`. Each plant planned as its own system.
 - [x] Step 1: per-plant load + PV-share learning (`profiles.py`, `PlantLearner`).
 - [x] Step 2: per-plant solves in shadow (`plan_plants`, `Plant 1/2 Plan` sensors).
-- [ ] Step 3: per-plant dispatch behind
-  `Per-phase planning` (off). - [ ] Step 4: shadow deploy.
+- [x] Step 3: per-plant dispatch behind `Per-phase planning` (off); REBALANCE
+  and the SOC-equalising export split retired; daily energy per-phase sums.
+- [ ] Step 4: shadow deploy.
 
 ### Forecast planner — 2026-12-14 (DEPLOYED in shadow, branch `feature/planner`)
 Design + rollout: `PLANNER.md`. Plans charge / self / export per half-hour over the
