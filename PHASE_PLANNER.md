@@ -73,4 +73,17 @@ SELF. Gates (`sell_min`, `buy_max`) are per plant.
 
 - The stated basis is "no net metering". If Amber's metering ever turns out to
   net the phases, this design still works (it's just conservative).
-- Solcast: confirm it's one site (both arrays) rather than two.
+- ~~Solcast: one site or two?~~ **One** (`hill_end`, checked 2026-12-17), so the
+  learned PV share is what splits it.
+
+## Build status (branch `feature/phase-planner`)
+
+- [x] **1. Learning** — `profiles.py` (pure) + `PlantLearner` in `learning.py`
+  (Store `sentinel_plants_<entry_id>`). 21 days kept, weight 0.85^age. A day seen
+  < 75% is skipped; a half-hour seen < 10 min is a gap (filled from neighbours).
+  Share is learned only with ≥ 0.25 kWh of site PV in the half-hour and not
+  when a full pack (≥ 97%) had its export capped (limit below 12 kW, or at the
+  ~7 kW ceiling). `sentinel.backfill_learning` rebuilds it from the recorder.
+  Sensor `Plant Profile Days` (attributes: `load_1`, `load_2`, `pv_share_1`).
+  Tests `tests/test_profiles.py`; on 10 days of real data: 41.4 / 32.0 kWh/day,
+  plant 1's share 0.29 at 08:00, 0.49 at noon, 0.78 at 18:00.

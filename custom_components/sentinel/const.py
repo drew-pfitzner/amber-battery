@@ -292,3 +292,10 @@ PLANNER_FLOOR_FROM_HOUR = 12         # evening floor applies from here to 22:00
 PLANNER_RATE_MARGIN_KW = 0.5         # added to the planned import while charging
 PLANNER_MIN_RATE_KW = 1.0            # smallest charge / export setpoint used
 PLANNER_PLAN_ATTR_SLOTS = 48         # half-hours of plan shown on the sensor
+
+# Per-phase planner (PHASE_PLANNER.md). Each plant + phase is its own system
+# (no net metering): own pack, load, solar share and limits; shared prices.
+# The DNSP/installer export ceiling per plant is ~7 kW (not visible in HA);
+# a plant exporting at least this much with a full pack is treated as
+# curtailing its solar, so that half-hour is not used to learn the PV share.
+PLANT_EXPORT_CEILING_KW = 6.8

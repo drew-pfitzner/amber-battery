@@ -68,6 +68,7 @@ async def async_setup_entry(
             coordinator, "learning_days", "Learning Days", "mdi:calendar-check", None,
         ),
         SentinelPeakTimeSensor(coordinator, "next_morning_peak", "Next Morning Peak"),
+        SentinelPlantProfileSensor(coordinator),
         SentinelPlanActionSensor(coordinator),
         SentinelPlanGainSensor(coordinator),
         SentinelPeakTimeSensor(coordinator, "next_evening_peak", "Next Evening Peak"),
@@ -426,3 +427,26 @@ class SentinelPlanGainSensor(CoordinatorEntity, SensorEntity):
     @property
     def native_value(self):
         return (self.coordinator.data or {}).get("plan_gain")
+
+
+class SentinelPlantProfileSensor(CoordinatorEntity, SensorEntity):
+    """Days in the per-plant learned profiles. Attributes carry each plant's
+    half-hour load (kWh, 48 values from 00:00 local) and plant 1's share of
+    site solar per half-hour (plant 2's is 1 − it), so drift can be checked."""
+
+    _unrecorded_attributes = frozenset({"load_1", "load_2", "pv_share_1"})
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{DOMAIN}_plant_profile_days"
+        self._attr_name = "Plant Profile Days"
+        self._attr_icon = "mdi:chart-bell-curve"
+        self._attr_device_info = coordinator.device_info
+
+    @property
+    def native_value(self):
+        return (self.coordinator.data or {}).get("plant_profile_days")
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        return (self.coordinator.data or {}).get("plant_profiles") or {}

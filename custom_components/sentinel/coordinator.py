@@ -134,8 +134,11 @@ from .const import (
     PLANNER_RATE_MARGIN_KW,
     PLANNER_MIN_RATE_KW,
     PLANNER_PLAN_ATTR_SLOTS,
+    PLANT_EXPORT_CEILING_KW,
 )
-from .learning import LoadLearner, MORNING_BAND, EVENING_BAND
+from .learning import (
+    LoadLearner, PlantLearner, MORNING_BAND, EVENING_BAND, sample_from_values,
+)
 from . import planner as plan_mod
 
 _LOGGER = logging.getLogger(__name__)
@@ -233,6 +236,8 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
         self._next_evening_peak: datetime | None = None
         # Learns per-window daily consumption so GRID_CHARGE targets self-tune.
         self._learner = LoadLearner(hass, config_entry.entry_id)
+        # Per-plant half-hour load + PV-share profiles for the per-phase planner.
+        self._plant_learner = PlantLearner(hass, config_entry.entry_id)
 
     def _load_options(self):
         """Load options from config entry (options override data)."""
@@ -318,6 +323,7 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
         """Fetch data from Sigen entities and evaluate priority mode."""
         try:
             await self._learner.async_load()
+            await self._plant_learner.async_load()
             config = self.config_entry.data
             soc_1 = self._get_state_float(config[CONF_SOC_1])
             soc_2 = self._get_state_float(config[CONF_SOC_2])
@@ -451,6 +457,9 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
             # Feed the load learner this cycle's consumption so GRID_CHARGE
             # targets self-tune from real usage.
             await self._learner.async_record(dt_util.now(), combined_load)
+            await self._plant_learner.async_record(
+                dt_util.now(), self._plant_sample(),
+            )
 
             # Calculate net battery power (sum of both plants)
             # Sigen battery_power: positive = charging, negative = discharging
@@ -501,6 +510,8 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
                     self._learner.evening_kwh(DEFAULT_SEED_EVENING_KWH), 2,
                 ),
                 "learning_days": self._learner.days_learned,
+                "plant_profile_days": self._plant_learner.days,
+                "plant_profiles": self._plant_profile_attrs(),
                 "evening_target_soc": self._compute_grid_charge_target(),
                 "overnight_target_soc": self._compute_overnight_target(
                     self._next_morning_peak,
@@ -1908,6 +1919,43 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
             "plan_detail": detail,
         }
 
+    def _plant_profile_attrs(self) -> dict:
+        """Learned per-plant profiles, rounded, for the visibility sensor."""
+        prof = self._plant_learner.profiles()
+        if prof is None:
+            return {}
+        load_1, load_2 = prof["load"]
+        return {
+            "load_1_kwh_per_day": round(sum(load_1), 1),
+            "load_2_kwh_per_day": round(sum(load_2), 1),
+            "load_1": [round(v, 2) for v in load_1],
+            "load_2": [round(v, 2) for v in load_2],
+            "pv_share_1": [round(v, 2) for v in prof["share"]],
+        }
+
+    def _plant_roles(self) -> dict[str, str]:
+        """Entity per role for the per-plant learner (live and backfill)."""
+        config = self.config_entry.data
+        return {
+            "load_1": LOAD_POWER_1, "load_2": LOAD_POWER_2,
+            "pv_1": PV_POWER_1, "pv_2": PV_POWER_2,
+            "soc_1": config[CONF_SOC_1], "soc_2": config[CONF_SOC_2],
+            "limit_1": config[CONF_EXPORT_LIMIT_1],
+            "limit_2": config[CONF_EXPORT_LIMIT_2],
+            "export_1": config[CONF_EXPORT_POWER_1],
+            "export_2": config[CONF_EXPORT_POWER_2],
+        }
+
+    def _plant_sample(self):
+        """This cycle's reading of both plants for the per-plant learner."""
+        held = {
+            role: self._get_state_float(entity_id)
+            for role, entity_id in self._plant_roles().items()
+        }
+        return sample_from_values(
+            held, DEFAULT_MAX_GRID_LIMIT, PLANT_EXPORT_CEILING_KW,
+        )
+
     async def async_backfill_learning(self) -> int:
         """Seed the load learner from recorder history and refresh.
 
@@ -1917,6 +1965,15 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
         """
         days = await self._learner.async_backfill(
             self.hass, [LOAD_POWER_1, LOAD_POWER_2], dt_util.now(),
+        )
+        plant_days = await self._plant_learner.async_backfill(
+            self.hass, self._plant_roles(), dt_util.now(),
+            full_limit_kw=DEFAULT_MAX_GRID_LIMIT,
+            ceiling_kw=PLANT_EXPORT_CEILING_KW,
+        )
+        _LOGGER.info(
+            "Backfill: %d days of site load, %d days of per-plant profiles",
+            days, plant_days,
         )
         await self.async_request_refresh()
         return days
