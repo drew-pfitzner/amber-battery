@@ -171,7 +171,8 @@ read-only `sensor.…learned_{morning,daytime,evening}_load` and `…learning_da
 ### Per-phase planner — 2026-12-17 (IN PROGRESS, branch `feature/phase-planner`)
 Plan + status: `PHASE_PLANNER.md`. Each plant planned as its own system.
 - [x] Step 1: per-plant load + PV-share learning (`profiles.py`, `PlantLearner`).
-- [ ] Step 2: per-plant planner solves. - [ ] Step 3: per-plant dispatch behind
+- [x] Step 2: per-plant solves in shadow (`plan_plants`, `Plant 1/2 Plan` sensors).
+- [ ] Step 3: per-plant dispatch behind
   `Per-phase planning` (off). - [ ] Step 4: shadow deploy.
 
 ### Forecast planner — 2026-12-14 (DEPLOYED in shadow, branch `feature/planner`)

@@ -135,6 +135,8 @@ from .const import (
     PLANNER_MIN_RATE_KW,
     PLANNER_PLAN_ATTR_SLOTS,
     PLANT_EXPORT_CEILING_KW,
+    PLANT_STEP_PCT,
+    GRID_CONNECTION_BY_PLANT,
 )
 from .learning import (
     LoadLearner, PlantLearner, MORNING_BAND, EVENING_BAND, sample_from_values,
@@ -207,6 +209,12 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
         self._plan_charge_active: bool = False
         self._plan_export_active: bool = False
         self._plan_rate_kw: float = 0.0
+        # Per-phase planner: one predicted + cautious plan per plant (always
+        # computed, shadow unless `Per-phase planning` is on), and this cycle's
+        # per-plant decision: {"action", "rate_kw", "detail"}.
+        self._plant_plans: list[plan_mod.PlantPlan] | None = None
+        self._plant_plan_status: str = "waiting"
+        self._plant_decisions: list[dict] = [_idle_decision(), _idle_decision()]
         self._forecast_warned_monotonic: float | None = None
         self._grid_charge_active: bool = False
         self._grid_charge_target: float = DEFAULT_GRID_CHARGE_MAX_SOC
@@ -389,11 +397,14 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
                 try:
                     await self._async_update_plan(mean_soc)
                     self._evaluate_plan(mean_soc)
+                    self._evaluate_plant_plans()
                 except Exception as err:  # noqa: BLE001
                     _LOGGER.warning("Planner step failed: %s", err)
                     self._plan_status = "error"
                     self._plan = self._plan_cautious = None
                     self._plan_charge_active = self._plan_export_active = False
+                    self._plant_plans = None
+                    self._plant_decisions = [_idle_decision(), _idle_decision()]
 
                 # Pre-compute GRID_CHARGE condition asynchronously before priority
                 # evaluation. Planner charging, when on, replaces it.
@@ -497,6 +508,7 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
                 "plan_charge_active": self._current_mode == MODE_PLAN_CHARGE,
                 "plan_export_active": self._current_mode == MODE_PLAN_EXPORT,
                 **self._plan_data(),
+                **self._plant_plan_data(),
                 "morning_export_floor_soc": self._morning_export_floor,
                 "next_morning_peak": self._next_morning_peak,
                 "next_evening_peak": self._next_evening_peak,
@@ -1556,6 +1568,11 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
             return False
         return state_1.state in GRID_ON_STATES and state_2.state in GRID_ON_STATES
 
+    def _is_plant_grid_connected(self, k: int) -> bool:
+        """Whether one plant (0 or 1) is on grid."""
+        state = self.hass.states.get(GRID_CONNECTION_BY_PLANT[k])
+        return state is not None and state.state in GRID_ON_STATES
+
     def _get_combined_pv_kw(self) -> float | None:
         """Read combined PV production from both Sigen plants (kW)."""
         pv_1 = self._get_state_float(PV_POWER_1)
@@ -1714,6 +1731,89 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
 
         return load_at
 
+    def _plant_socs(self) -> list[float | None]:
+        config = self.config_entry.data
+        return [
+            self._get_state_float(config[CONF_SOC_1]),
+            self._get_state_float(config[CONF_SOC_2]),
+        ]
+
+    def _plant_params(self, k: int) -> plan_mod.Params:
+        """One plant + phase as its own system: own 24.5 kWh pack and reserve,
+        half the site's charge / export allowance (each plant has its own
+        ~7 kW export ceiling), its own inverter limits."""
+        config = self.config_entry.data
+        capacity = config.get(CONF_CAPACITY_KWH, 24.5)
+        pct = capacity / 100.0
+        backup = self._get_state_float(
+            config[CONF_BACKUP_SOC_1 if k == 0 else CONF_BACKUP_SOC_2]
+        )
+        if backup is None:
+            backup = self._backup_reserve_soc()
+        min_reserve = self._opts[OPT_GRID_CHARGE_MIN_RESERVE_SOC]
+        return plan_mod.Params(
+            capacity_kwh=capacity,
+            backup_kwh=backup * pct,
+            export_floor_kwh=max(backup, min_reserve) * pct,
+            grid_max_kwh=self._opts[OPT_GRID_CHARGE_MAX_SOC] * pct,
+            grid_charge_kw=min(DEFAULT_MAX_GRID_LIMIT, self._opts[OPT_GRID_CHARGE_RATE_KW] / 2),
+            batt_charge_kw=PLANNER_BATT_CHARGE_KW / 2,
+            batt_discharge_kw=PLANNER_BATT_DISCHARGE_KW / 2,
+            export_kw=min(DEFAULT_MAX_GRID_LIMIT, self._opts[OPT_PLANNER_EXPORT_KW] / 2),
+            import_kw=DEFAULT_MAX_GRID_LIMIT,
+            eff_charge=PLANNER_EFFICIENCY,
+            eff_discharge=PLANNER_EFFICIENCY,
+            wear=self._opts[OPT_PLANNER_WEAR_COST],
+            step_pct=PLANT_STEP_PCT,
+        )
+
+    def _plant_inputs(self, pv_map: dict[datetime, float]) -> list[plan_mod.PlantInputs]:
+        """Per-plant planner inputs: own learned load profile, Solcast × own
+        learned PV share, live load/PV of that plant. Until a day is learned:
+        the site profile and an even split."""
+        profiles = self._plant_learner.profiles()
+        if profiles is not None:
+            loads = profiles["load"]
+            share_1 = profiles["share"]
+        else:
+            site = self._learner.slot_profile(
+                {
+                    "morning": DEFAULT_SEED_MORNING_KWH,
+                    "daytime": DEFAULT_SEED_DAYTIME_KWH,
+                    "evening": DEFAULT_SEED_EVENING_KWH,
+                },
+                PLANNER_NIGHT_SEED_KW,
+            )
+            loads = [[v / 2 for v in site], [v / 2 for v in site]]
+            share_1 = [0.5] * 48
+        live = [
+            (self._get_state_float(LOAD_POWER_1), self._get_state_float(PV_POWER_1)),
+            (self._get_state_float(LOAD_POWER_2), self._get_state_float(PV_POWER_2)),
+        ]
+
+        def _slot(when: datetime) -> int:
+            local = dt_util.as_local(when)
+            return local.hour * 2 + (1 if local.minute >= 30 else 0)
+
+        def make(k: int) -> plan_mod.PlantInputs:
+            load = loads[k]
+            share = share_1 if k == 0 else [1.0 - v for v in share_1]
+
+            def load_at(when: datetime) -> float:
+                return load[_slot(when)]
+
+            def pv_at(when: datetime) -> float | None:
+                total = pv_map.get(when)
+                return None if total is None else total * share[_slot(when)]
+
+            return plan_mod.PlantInputs(
+                soc_pct=0.0, params=self._plant_params(k),
+                load_kwh_at=load_at, pv_kw_at=pv_at,
+                live_load_kw=live[k][0], live_pv_kw=live[k][1],
+            )
+
+        return [make(0), make(1)]
+
     async def _async_update_plan(self, mean_soc: float) -> None:
         """Re-plan every PLANNER_INTERVAL_S (and on start). Runs whether or not
         the PLAN_* modes are on, so the plan can be watched in shadow first."""
@@ -1727,8 +1827,9 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
         general = await self._async_fetch_amber_forecasts("general")
         feed_in = await self._async_fetch_amber_forecasts("feed_in")
         if not general or not feed_in:
-            self._plan_status = "no forecast"
+            self._plan_status = self._plant_plan_status = "no forecast"
             self._plan = self._plan_cautious = None
+            self._plant_plans = None
             return
 
         pv_map = self._solcast_pv_map()
@@ -1763,6 +1864,45 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
                 plan_mod.solve(slots, mean_soc, params, now=now),
                 plan_mod.solve(slots, mean_soc, params, cautious=True, now=now),
             )
+
+        plant_inputs = self._plant_inputs(pv_map)
+        socs = self._plant_socs()
+
+        def _work_plants():
+            for pl, soc in zip(plant_inputs, socs):
+                pl.soc_pct = soc
+            return plan_mod.plan_plants(
+                general, feed_in, now, plant_inputs,
+                live_import=live_import, live_feed_in=live_feed,
+                evening_floor=evening_floor, tz=tz,
+                floor_from_hour=PLANNER_FLOOR_FROM_HOUR,
+                evening_start_hour=EVENING_BAND[0],
+                evening_end_hour=EVENING_BAND[1],
+            )
+
+        # Per-plant plans first, on their own: a fault here must not stop the
+        # pooled plan (which runs the batteries while per-phase is off).
+        if None in socs:
+            self._plant_plans = None
+            self._plant_plan_status = "no SOC"
+        else:
+            try:
+                plant_plans = await self.hass.async_add_executor_job(_work_plants)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Per-plant planner failed: %s", err)
+                self._plant_plans = None
+                self._plant_plan_status = "error"
+            else:
+                if all(pp.plan.slots for pp in plant_plans):
+                    self._plant_plans = plant_plans
+                    self._plant_plan_status = (
+                        "ok" if self._plant_learner.days else "ok (seed profiles)"
+                    )
+                    if not pv_map:
+                        self._plant_plan_status += " (no solar forecast)"
+                else:
+                    self._plant_plans = None
+                    self._plant_plan_status = "no forecast"
 
         try:
             plan, cautious = await self.hass.async_add_executor_job(_work)
@@ -1839,6 +1979,66 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
             self._plan_rate_kw = self._quantise_rate(
                 rate, self._opts[OPT_GRID_CHARGE_RATE_KW],
             )
+
+    def _evaluate_plant_plans(self) -> None:
+        """Decide this cycle's action for each plant from its own plan and the
+        live prices: EXPORT, CHARGE or SELF, with a per-plant setpoint. Runs
+        every cycle (shadow) so both plants' decisions are visible."""
+        self._plant_decisions = [_idle_decision(), _idle_decision()]
+        if not self._plant_plans:
+            return
+        now = dt_util.now()
+        live_feed = self._get_state_float(AMBER_FEED_IN_PRICE)
+        live_import = self._get_state_float(AMBER_GENERAL_PRICE)
+        socs = self._plant_socs()
+        for k, pp in enumerate(self._plant_plans):
+            slot = pp.plan.slot_at(now)
+            cslot = pp.cautious.slot_at(now)
+            soc = socs[k]
+            params = self._plant_params(k)
+            on_grid = self._is_plant_grid_connected(k)
+            decision = _idle_decision()
+            decision["detail"] = {
+                "slot_action": slot.action if slot else None,
+                "slot_target_soc": slot.soc_end if slot else None,
+                "sell_min": slot.sell_min if slot else None,
+                "cautious_action": cslot.action if cslot else None,
+                "buy_max": cslot.buy_max if cslot else None,
+            }
+            if slot is None or soc is None:
+                self._plant_decisions[k] = decision
+                continue
+            if (
+                slot.action == plan_mod.ACTION_EXPORT
+                and on_grid
+                and live_feed is not None
+                and live_feed >= slot.sell_min
+            ):
+                floor = params.export_floor_kwh / params.capacity_kwh * 100
+                draining = slot.soc_end < slot.soc_start
+                if not draining or soc > max(floor, slot.soc_end - 1.0):
+                    hours = max(1e-6, (slot.end - slot.start).total_seconds() / 3600)
+                    decision["action"] = plan_mod.ACTION_EXPORT
+                    decision["rate_kw"] = self._quantise_rate(
+                        -slot.grid_kwh / hours, params.export_kw,
+                    )
+                    self._plant_decisions[k] = decision
+                    continue
+            if (
+                cslot is not None
+                and cslot.action == plan_mod.ACTION_CHARGE
+                and on_grid
+                and live_import is not None
+                and live_import <= cslot.buy_max
+                and soc < self._opts[OPT_GRID_CHARGE_MAX_SOC]
+            ):
+                hours = max(1e-6, (cslot.end - cslot.start).total_seconds() / 3600)
+                decision["action"] = plan_mod.ACTION_CHARGE
+                decision["rate_kw"] = self._quantise_rate(
+                    max(0.0, cslot.grid_kwh) / hours + PLANNER_RATE_MARGIN_KW,
+                    params.grid_charge_kw,
+                )
+            self._plant_decisions[k] = decision
 
     @staticmethod
     def _quantise_rate(rate_kw: float, cap_kw: float) -> float:
@@ -1955,6 +2155,60 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
         return sample_from_values(
             held, DEFAULT_MAX_GRID_LIMIT, PLANT_EXPORT_CEILING_KW,
         )
+
+    def _plant_plan_data(self) -> dict:
+        """Per-plant plan values for the sensors."""
+        try:
+            return self._plant_plan_data_inner()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Per-plant plan sensor data failed: %s", err)
+            return {"plant_plans": [None, None],
+                    "plant_plan_status": "error", "phase_plan_gain": None}
+
+    def _plant_plan_data_inner(self) -> dict:
+        plans = self._plant_plans
+        out: list[dict | None] = [None, None]
+        if plans:
+            socs = self._plant_socs()
+            for k, pp in enumerate(plans):
+                plan, cautious = pp.plan, pp.cautious
+                decision = self._plant_decisions[k]
+                rows = [
+                    {
+                        "t": dt_util.as_local(s.start).isoformat(timespec="minutes"),
+                        "a": s.action, "ca": c.action, "soc": s.soc_end,
+                        "self": s.soc_self, "grid": s.grid_kwh, "imp": s.imp,
+                        "exp": s.exp, "sell": s.sell_min, "pv": s.pv_kwh,
+                        "load": s.load_kwh,
+                    }
+                    for s, c in zip(
+                        plan.slots[:PLANNER_PLAN_ATTR_SLOTS],
+                        cautious.slots[:PLANNER_PLAN_ATTR_SLOTS],
+                    )
+                ]
+                out[k] = {
+                    "action": decision["action"],
+                    "gain": round(plan.gain, 2),
+                    "detail": {
+                        "soc": socs[k],
+                        "made": self._plan_time.isoformat() if self._plan_time else None,
+                        "until": dt_util.as_local(plan.slots[-1].end).isoformat(),
+                        "plan_value": round(-plan.cost, 2),
+                        "self_value": round(-plan.baseline_cost, 2),
+                        "cautious_gain": round(cautious.gain, 2),
+                        "rate_kw": decision["rate_kw"],
+                        **decision["detail"],
+                    },
+                    "slots": rows,
+                }
+        gain = (
+            round(sum(x["gain"] for x in out), 2) if all(out) else None
+        )
+        return {
+            "plant_plans": out,
+            "plant_plan_status": self._plant_plan_status,
+            "phase_plan_gain": gain,
+        }
 
     async def async_backfill_learning(self) -> int:
         """Seed the load learner from recorder history and refresh.
@@ -2255,3 +2509,8 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
         if not state or state.state in ("unknown", "unavailable"):
             return None
         return state.state == "on"
+
+
+def _idle_decision() -> dict:
+    """A plant decision that does nothing (self-consumption)."""
+    return {"action": plan_mod.ACTION_SELF, "rate_kw": 0.0, "detail": {}}

@@ -87,3 +87,13 @@ SELF. Gates (`sell_min`, `buy_max`) are per plant.
   Sensor `Plant Profile Days` (attributes: `load_1`, `load_2`, `pv_share_1`).
   Tests `tests/test_profiles.py`; on 10 days of real data: 41.4 / 32.0 kWh/day,
   plant 1's share 0.29 at 08:00, 0.49 at noon, 0.78 at 18:00.
+- [x] **2. Planner** — `planner.plan_plants`: per plant its own 24.5 kWh pack,
+  SOC, backup/reserve, evening floor, load profile, PV = Solcast × learned share,
+  half the site charge/export allowance (≤ 12 kW each), 1 % SOC steps. Predicted +
+  cautious solve per plant, always run (shadow). Sensors `Plant 1 Plan`,
+  `Plant 2 Plan` (state = this cycle's per-plant decision; attrs detail + `slots`)
+  and `Per-phase Plan Expected Gain`. Replay `tests/test_phase_replay.py` (real
+  15–17 Dec, gitignored fixture): per-plant never plans an overnight import the
+  other pack was to cover; on the 16th plant 1 imported 4.7 kWh for real, the
+  per-plant plan < 1 kWh. Per-plant ≥ pooled on money both nights ($20.23 vs
+  $18.94, $19.24 vs $18.76).

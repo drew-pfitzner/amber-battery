@@ -299,3 +299,7 @@ PLANNER_PLAN_ATTR_SLOTS = 48         # half-hours of plan shown on the sensor
 # a plant exporting at least this much with a full pack is treated as
 # curtailing its solar, so that half-hour is not used to learn the PV share.
 PLANT_EXPORT_CEILING_KW = 6.8
+# Per-plant state resolution, % of one 24.5 kWh pack: 1 % = 0.245 kWh, the
+# same kWh step as the pooled planner's 0.5 % of 49 kWh, at half the states.
+PLANT_STEP_PCT = 1.0
+GRID_CONNECTION_BY_PLANT = (GRID_CONNECTION_1, GRID_CONNECTION_2)

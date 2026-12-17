@@ -456,3 +456,67 @@ def baseline_cost(slots: list[Slot], soc_pct: float, p: Params,
             total -= min(-net, p.export_kw * s.hours) * max(0.0, price)
         cur = nxt
     return total - cur * end_value
+
+
+# ------------------------------------------------------------ per plant ----
+
+@dataclass
+class PlantInputs:
+    """One plant + phase as its own system (no net metering): its own pack,
+    SOC, load, share of the site's solar and limits. Prices are shared."""
+
+    soc_pct: float
+    params: Params
+    load_kwh_at: object          # callable(UTC slot start) -> kWh per half-hour
+    pv_kw_at: object             # callable(UTC slot start) -> avg kW or None
+    live_pv_kw: float | None = None
+    live_load_kw: float | None = None
+
+
+@dataclass
+class PlantPlan:
+    plan: Plan                   # predicted feed-in — used for exports
+    cautious: Plan               # low-band feed-in — used for grid buying
+
+
+def plan_plants(
+    general: list[dict],
+    feed_in: list[dict],
+    now: datetime,
+    plants: list[PlantInputs],
+    *,
+    live_import: float | None = None,
+    live_feed_in: float | None = None,
+    evening_floor: bool = True,
+    tz=None,
+    floor_from_hour: int = 12,
+    evening_start_hour: int = 16,
+    evening_end_hour: int = 22,
+) -> list[PlantPlan]:
+    """A predicted and a cautious plan for each plant, from shared prices.
+
+    Each plant's slots carry only its own load and its own solar, so a plant
+    can never plan on energy that is sitting in the other pack. The evening
+    floor (when on) is that plant's reserve plus *its own* evening load ahead.
+    """
+    out = []
+    for pl in plants:
+        slots = build_slots(
+            general, feed_in, now,
+            pv_kw_at=pl.pv_kw_at, load_kwh_at=pl.load_kwh_at,
+            live_pv_kw=pl.live_pv_kw, live_load_kw=pl.live_load_kw,
+            live_import=live_import, live_feed_in=live_feed_in,
+        )
+        if evening_floor and tz is not None:
+            apply_evening_floor(
+                slots, reserve_kwh=pl.params.export_floor_kwh,
+                load_kwh_at=pl.load_kwh_at, tz=tz,
+                floor_from_hour=floor_from_hour,
+                evening_start_hour=evening_start_hour,
+                evening_end_hour=evening_end_hour,
+            )
+        out.append(PlantPlan(
+            plan=solve(slots, pl.soc_pct, pl.params, now=now),
+            cautious=solve(slots, pl.soc_pct, pl.params, cautious=True, now=now),
+        ))
+    return out
