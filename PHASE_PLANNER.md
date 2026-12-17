@@ -108,3 +108,9 @@ SELF. Gates (`sell_min`, `buy_max`) are per plant.
   the old rebalance options stay in the config flow, unused. Daily grid
   import/export = per-phase sums. Tests `tests/test_phase_dispatch.py`
   (stubbed HA, synthetic data).
+- [x] **4. Shadow deploy** — 2026-12-17 21:19. Live files were identical to
+  4235f85; backed up, copied, `__pycache__` cleared, HA restarted, backfill
+  9 days. First learned plans at 21:25, SOC 36.6 / 32.4: plant 1 (≈ 1 kW
+  overnight load) reaches its 10–11 % backup by ~02:00 and imports to morning;
+  plant 2 coasts to 13 % with no import. Neither plan buys (overnight import
+  ~21c is above both buy_max). Switch left OFF.

@@ -171,7 +171,11 @@ Plan + status: `PHASE_PLANNER.md`. Each plant planned as its own system.
 - [x] Step 2: per-plant solves in shadow (`plan_plants`, `Plant 1/2 Plan` sensors).
 - [x] Step 3: per-plant dispatch behind `Per-phase planning` (off); REBALANCE
   and the SOC-equalising export split retired; daily energy per-phase sums.
-- [ ] Step 4: shadow deploy.
+- [x] Step 4: deployed in shadow 2026-12-17 21:19 (live verified == 4235f85
+  first; backup in session scratchpad `live_backup_2026-12-17`). Backfill: 9 days
+  per plant. `Per-phase planning` OFF. Stale entities to delete in HA: Enable
+  Rebalancing, Rebalancing Active, Rebalance Start/Stop/Transfer numbers.
+- [ ] Shadow nights → turn `Per-phase planning` on.
 
 ### Forecast planner — 2026-12-14 (DEPLOYED in shadow, branch `feature/planner`)
 Design + rollout: `PLANNER.md`. Plans charge / self / export per half-hour over the
