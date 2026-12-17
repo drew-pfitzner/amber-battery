@@ -2033,9 +2033,12 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
         """MORNING_EXPORT: both packs Command Discharging (PV First), export capped
         at the configured rate.
 
-        The rate is split with a bias toward the *higher*-SOC pack (the mirror of
-        the GRID_CHARGE split), so selling also pulls the two packs together and
-        REBALANCE has nothing left to do.
+        Rebalance-by-export: while the packs differ by more than the rebalance
+        stop threshold (3%), only the *higher*-SOC pack exports; the lower pack
+        sits at export 0 and just covers its own phase's load. Once they're
+        within the threshold both packs share the rate evenly. Selling therefore
+        brings the packs together without REBALANCE running. Cost: while one
+        pack sells alone, the total rate is that pack's own cap (~7 kW).
 
         Import limits are left at full: the floor is what keeps us off the grid,
         and clamping import to 0 would only turn an unexpected load spike into a
@@ -2052,15 +2055,16 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
             rate_1 = rate_2 = per_plant
         else:
             soc_diff = abs(soc_1 - soc_2)
-            share_higher = 0.5 + soc_diff / 200.0
-            share_lower = 1.0 - share_higher
-
-            if soc_1 >= soc_2:
-                rate_1 = min(export_rate_kw * share_higher, DEFAULT_MAX_GRID_LIMIT)
-                rate_2 = min(export_rate_kw * share_lower, DEFAULT_MAX_GRID_LIMIT)
+            if soc_diff <= self._opts[OPT_REBALANCE_STOP_THRESHOLD]:
+                rate_1 = rate_2 = min(export_rate_kw / 2, DEFAULT_MAX_GRID_LIMIT)
+            elif soc_1 > soc_2:
+                rate_1, rate_2 = min(export_rate_kw, DEFAULT_MAX_GRID_LIMIT), 0.0
             else:
-                rate_2 = min(export_rate_kw * share_higher, DEFAULT_MAX_GRID_LIMIT)
-                rate_1 = min(export_rate_kw * share_lower, DEFAULT_MAX_GRID_LIMIT)
+                rate_1, rate_2 = 0.0, min(export_rate_kw, DEFAULT_MAX_GRID_LIMIT)
+            _LOGGER.debug(
+                "EXPORT split: SOC %.1f%%/%.1f%% → plant1 %.2fkW plant2 %.2fkW",
+                soc_1, soc_2, rate_1, rate_2,
+            )
 
         await self._set_both_mode(MODE_COMMAND_DISCHARGING_PV_FIRST)
         await self._call_service_set_limit(config[CONF_EXPORT_LIMIT_1], rate_1)
