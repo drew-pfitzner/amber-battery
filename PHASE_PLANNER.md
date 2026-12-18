@@ -114,3 +114,21 @@ SELF. Gates (`sell_min`, `buy_max`) are per plant.
   overnight load) reaches its 10–11 % backup by ~02:00 and imports to morning;
   plant 2 coasts to 13 % with no import. Neither plan buys (overnight import
   ~21c is above both buy_max). Switch left OFF.
+
+## Review 19 Dec (first night live)
+
+Per-phase planning + cautious export gate went live 2026-12-18 15:18. Baseline to
+beat, night 17→18 Dec (pooled planner):
+
+| | S1 (.82) | S2 (.79) |
+|---|---|---|
+| Evening export 19:30–21:00 @ ~17c | ~5 kWh | ~3 kWh |
+| Hit 10% floor | ~02:00 | ~02:00 |
+| Overnight/morning import @ 22–31c | 7.0 kWh (to ~09:30) | 4.4 kWh (to ~07:00) |
+
+Expected tonight (15:08 plans): S1 no evening export; S2 only the 21:30 slot.
+Check: per-phase import 22:00–09:30, evening export per plant, any FAILSAFE or
+mode chatter, and overnight load vs profile (S1 8.9 / S2 4.9 kWh 22–07; recent
+nights swing −50…+118% per plant). Next idea: Solcast reads ~8% high.
+Data: 5-min recorder statistics (`ha_get_history` source=statistics, period
+5minute); plan `slots` are not recorded, so read the live plan sensors.
