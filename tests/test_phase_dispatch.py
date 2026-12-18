@@ -230,3 +230,25 @@ def test_rebalance_retired():
     co, _, _ = _coordinator(90, 20)
     assert not hasattr(co, "_async_apply_rebalance")
     assert all("REBALANCE" not in m for m in co._mode_enabled)
+
+
+def test_battery_export_needs_cautious_plan_to_agree():
+    # Plant 1 drains to sell at the peak. If the cautious plan says SELF for
+    # this slot, the sale is a coin-flip on load/prices: hold the energy.
+    import dataclasses
+    co, data, calls = _coordinator(92, 30, {
+        K.OPT_PHASE_PLANNING: True, "plan_export_enabled": True,
+    })
+    asyncio.run(_cycle(co, 61))
+    assert co._plant_decisions[0]["action"] == P.ACTION_EXPORT
+    slot = co._plant_plans[0].plan.slot_at(_Clock.now)
+    assert slot.soc_end < slot.soc_start  # a battery (draining) export
+    for pp in co._plant_plans:
+        orig = pp.cautious.slot_at
+        pp.cautious.slot_at = (lambda o: lambda t: dataclasses.replace(
+            o(t), action=P.ACTION_SELF))(orig)
+    co._evaluate_plant_plans()
+    assert co._plant_decisions[0]["action"] != P.ACTION_EXPORT
+    co._plan_cautious.slot_at = lambda t: None
+    co._evaluate_plan(61)
+    assert not co._plan_export_active

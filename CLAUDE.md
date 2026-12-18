@@ -175,7 +175,15 @@ Plan + status: `PHASE_PLANNER.md`. Each plant planned as its own system.
   first; backup in session scratchpad `live_backup_2026-12-17`). Backfill: 9 days
   per plant. `Per-phase planning` OFF. Stale entities to delete in HA: Enable
   Rebalancing, Rebalancing Active, Rebalance Start/Stop/Transfer numbers.
-- [ ] Shadow nights → turn `Per-phase planning` on.
+- [x] **2026-12-18 15:18: `Per-phase planning` ON** (Drew's OK). Same deploy added
+  the **cautious gate**: a *battery* (draining) export also needs the cautious
+  plan to say EXPORT, pooled and per-plant (`_cautious_agrees`). Why: 17→18 Dec
+  it sold ~8 kWh at 17c and bought ~11 kWh back overnight at 22–31c; a load miss
+  costs ~2× what a right call earns, and overnight load per plant swings −50…+118%.
+  Live files verified == f4ae688 first; backup in session scratchpad
+  `live_backup_2026-12-18`.
+- [ ] Watch first nights: plant 1 should hold its charge in the evening; check
+  overnight imports per phase. Next idea: Solcast reads ~8% high (learn a factor).
 
 ### Forecast planner — 2026-12-14 (DEPLOYED in shadow, branch `feature/planner`)
 Design + rollout: `PLANNER.md`. Plans charge / self / export per half-hour over the

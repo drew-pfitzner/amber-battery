@@ -1888,7 +1888,10 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
         ):
             floor = self._kwh_to_soc(self._planner_params().export_floor_kwh)
             draining = slot.soc_end < slot.soc_start
-            if not draining or mean_soc > max(floor, slot.soc_end - 1.0):
+            if not draining or (
+                _cautious_agrees(cslot)
+                and mean_soc > max(floor, slot.soc_end - 1.0)
+            ):
                 hours = max(1e-6, (slot.end - slot.start).total_seconds() / 3600)
                 rate = -slot.grid_kwh / hours
                 self._plan_export_active = True
@@ -1950,7 +1953,10 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
             ):
                 floor = params.export_floor_kwh / params.capacity_kwh * 100
                 draining = slot.soc_end < slot.soc_start
-                if not draining or soc > max(floor, slot.soc_end - 1.0):
+                if not draining or (
+                    _cautious_agrees(cslot)
+                    and soc > max(floor, slot.soc_end - 1.0)
+                ):
                     hours = max(1e-6, (slot.end - slot.start).total_seconds() / 3600)
                     decision["action"] = plan_mod.ACTION_EXPORT
                     decision["rate_kw"] = self._quantise_rate(
@@ -2427,6 +2433,19 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
         if not state or state.state in ("unknown", "unavailable"):
             return None
         return state.state == "on"
+
+
+def _cautious_agrees(cslot) -> bool:
+    """Selling battery energy also needs the cautious plan to say EXPORT.
+
+    A kWh sold that turns out to be needed is bought back at the import
+    price (~21-24c overnight) but only earned the feed-in (~11-17c), so a
+    load or price miss costs about twice what a right call earns. The
+    cautious plan prices feed-in at the low band, so it only agrees when
+    the sale still pays with room to spare (seen 17->18 Dec: ~8 kWh sold
+    at 17c, ~11 kWh bought back at 22-31c). Solar-only exports skip this.
+    """
+    return cslot is not None and cslot.action == plan_mod.ACTION_EXPORT
 
 
 def _idle_decision() -> dict:
