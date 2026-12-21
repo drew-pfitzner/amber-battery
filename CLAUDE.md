@@ -186,7 +186,7 @@ Plan + status: `PHASE_PLANNER.md`. Each plant planned as its own system.
   `live_backup_2026-12-18`.
 - [ ] Watch first nights: plant 1 should hold its charge in the evening; check
   overnight imports per phase. Next idea: Solcast reads ~8% high (learn a factor).
-- [x] **2026-12-21 review → selling fixes (DEPLOYED 2026-12-21 14:23, uncommitted).** 11–21 Dec,
+- [x] **2026-12-21 review → selling fixes (DEPLOYED 2026-12-21 14:23, f864c68).** 11–21 Dec,
   Sentinel netted +$35.40 vs ~+$37.60 for plain self-consumption (my sim):
   no better. Leaks: plant 1 sold at 8–12c (midday solar it could have stored,
   and battery at night) yet never reached full, then bought back at 20–30c;
