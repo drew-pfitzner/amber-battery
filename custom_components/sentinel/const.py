@@ -305,4 +305,17 @@ PLANT_EXPORT_CEILING_KW = 6.8
 # Per-plant state resolution, % of one 24.5 kWh pack: 1 % = 0.245 kWh, the
 # same kWh step as the pooled planner's 0.5 % of 49 kWh, at half the states.
 PLANT_STEP_PCT = 1.0
+# Selling and holding (2026-12-21). A plant below PLANT_FULL_SOC only sells
+# (battery or solar it could store) when its lean "spare" plan also says EXPORT
+# (planner.SPARE_* factors). Once a plant changes action it holds that action
+# PLANT_HOLD_S unless a hard reason ends it (off grid, feed-in below
+# PLANT_SELL_STOP_PRICE, pack at its floor, charge at max) — the plan
+# re-solves every 5 min on live load, so without this it flipped 60-100 times
+# a day. Staying in EXPORT allows the live feed-in to dip PLANT_SELL_HYSTERESIS
+# below the slot's sell_min before it stops.
+PLANT_FULL_SOC = 97.0
+PLANT_HOLD_S = 900
+PLANT_SELL_HYSTERESIS = 0.02
+PLANT_SELL_STOP_PRICE = 0.01
+PLANT_SPIKE_PRICE = 0.30            # a held SELF gives way at once to feed-in this high
 GRID_CONNECTION_BY_PLANT = (GRID_CONNECTION_1, GRID_CONNECTION_2)

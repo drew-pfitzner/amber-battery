@@ -477,6 +477,28 @@ class PlantInputs:
 class PlantPlan:
     plan: Plan                   # predicted feed-in — used for exports
     cautious: Plan               # low-band feed-in — used for grid buying
+    spare: Plan | None = None    # lean day (more load, less sun) — may we sell?
+
+
+# The "spare" plan asks: if tonight's load runs high and tomorrow's sun runs low,
+# would selling now still pay? A kWh sold that is then bought back costs the
+# import price (20-30c) but earned only the feed-in (5-15c), so a sale must
+# survive a bad guess. Seen 17-21 Dec: plant 1 sold at 8-12c (solar at midday,
+# battery at night) yet never reached full, and bought it back at 20-30c.
+SPARE_LOAD_FACTOR = 1.25         # night load per plant swings -50..+118 %
+SPARE_PV_FACTOR = 0.85           # Solcast reads ~8 % high, plus the share error
+
+
+def lean_slots(slots: list[Slot], load_factor: float = SPARE_LOAD_FACTOR,
+               pv_factor: float = SPARE_PV_FACTOR) -> list[Slot]:
+    """The same slots on a worse day: load scaled up, solar scaled down."""
+    out = []
+    for s in slots:
+        c = Slot(start=s.start, end=s.end, imp=s.imp, exp=s.exp, exp_low=s.exp_low,
+                 descriptor=s.descriptor, pv_kwh=s.pv_kwh * pv_factor,
+                 load_kwh=s.load_kwh * load_factor, floor_kwh=s.floor_kwh)
+        out.append(c)
+    return out
 
 
 def plan_plants(
@@ -518,5 +540,6 @@ def plan_plants(
         out.append(PlantPlan(
             plan=solve(slots, pl.soc_pct, pl.params, now=now),
             cautious=solve(slots, pl.soc_pct, pl.params, cautious=True, now=now),
+            spare=solve(lean_slots(slots), pl.soc_pct, pl.params, cautious=True, now=now),
         ))
     return out

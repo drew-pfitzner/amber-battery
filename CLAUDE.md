@@ -9,12 +9,14 @@
 
 ## Net Metering
 
-**Treat as NOT net metered (Drew, 2026-12-17).** Each phase is billed on its own:
-a kWh bought on one phase is never cancelled by a kWh sold on the other. So
-rebalancing costs a buy at import price plus a sale at feed-in (it ran
-$0.30–2.20/day, 10–14 Dec), and each plant + phase must be planned as its own
-system. See `PHASE_PLANNER.md`. (The old note assumed the meter netted both
-phases; that was never verified.)
+**Billed together, charged separately — NOT net metered** (Drew, 2026-12-21;
+use this wording). One meter and one bill for the whole house, but each phase is
+charged on its own: a kWh bought on one phase is never offset by a kWh sold on
+the other. So moving energy between packs costs a buy at import price plus a
+sale at feed-in (rebalancing ran $0.30–2.20/day, 10–14 Dec), and each plant +
+phase is planned as its own system. See `PHASE_PLANNER.md`. One phase will often
+use more than the other (house load on phase 1; the silo fans can swing it) —
+Drew won't move circuits, so each phase is optimised as it stands.
 
 ## Home Assistant Integration
 
@@ -184,6 +186,21 @@ Plan + status: `PHASE_PLANNER.md`. Each plant planned as its own system.
   `live_backup_2026-12-18`.
 - [ ] Watch first nights: plant 1 should hold its charge in the evening; check
   overnight imports per phase. Next idea: Solcast reads ~8% high (learn a factor).
+- [x] **2026-12-21 review → selling fixes (DEPLOYED 2026-12-21 14:23, uncommitted).** 11–21 Dec,
+  Sentinel netted +$35.40 vs ~+$37.60 for plain self-consumption (my sim):
+  no better. Leaks: plant 1 sold at 8–12c (midday solar it could have stored,
+  and battery at night) yet never reached full, then bought back at 20–30c;
+  60–100 mode changes/day (plan re-solves every 5 min on live load);
+  MORNING_EXPORT (pooled, min price 1c) sold both packs at 10c from 04:00 on
+  21 Dec. Changes: (1) **spare plan** — a third per-plant solve on a lean day
+  (load ×1.25, PV ×0.85, low-band feed-in); below 97% SOC any sale, solar or
+  battery, needs it to say EXPORT too; (2) **hold** — each plant keeps its
+  action 15 min (`PLANT_HOLD_S`) unless off grid / feed-in < 1c / at floor /
+  charge at max; a held SELF gives way only to feed-in ≥ 30c; staying in
+  EXPORT allows a 2c price dip; (3) MORNING_EXPORT stands aside while
+  Per-phase planning is on. Plan slots carry `sa` (spare action). Tests:
+  `test_phase_dispatch.py` (+4); rolling replay `tests/replay_rolling.py`
+  (imperfect forecasts: 7-day profiles, real prices; ~2 min/day).
 
 ### Forecast planner — 2026-12-14 (DEPLOYED in shadow, branch `feature/planner`)
 Design + rollout: `PLANNER.md`. Plans charge / self / export per half-hour over the

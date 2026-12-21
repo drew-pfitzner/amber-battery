@@ -129,6 +129,11 @@ from .const import (
     PLANNER_PLAN_ATTR_SLOTS,
     PLANT_EXPORT_CEILING_KW,
     PLANT_STEP_PCT,
+    PLANT_FULL_SOC,
+    PLANT_HOLD_S,
+    PLANT_SELL_HYSTERESIS,
+    PLANT_SELL_STOP_PRICE,
+    PLANT_SPIKE_PRICE,
     OPT_PHASE_PLANNING,
     DEFAULT_PHASE_PLANNING,
     GRID_CONNECTION_BY_PLANT,
@@ -209,6 +214,10 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
         self._plant_plans: list[plan_mod.PlantPlan] | None = None
         self._plant_plan_status: str = "waiting"
         self._plant_decisions: list[dict] = [_idle_decision(), _idle_decision()]
+        # Per plant: (action, since) of the action last acted on, for the hold.
+        self._plant_held: list[tuple[str, datetime | None]] = [
+            (plan_mod.ACTION_SELF, None), (plan_mod.ACTION_SELF, None),
+        ]
         self._forecast_warned_monotonic: float | None = None
         self._grid_charge_active: bool = False
         self._grid_charge_target: float = DEFAULT_GRID_CHARGE_MAX_SOC
@@ -574,8 +583,11 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
             if self._plan_export_active:
                 return MODE_PLAN_EXPORT
 
-        # Priority 4: MORNING_EXPORT
-        if self.is_mode_enabled(MODE_MORNING_EXPORT):
+        # Priority 4: MORNING_EXPORT — pooled (both packs at one rate, one
+        # floor), so it stands aside while per-phase planning runs: the plant
+        # plans already cover the morning. On 21 Dec it sold both packs at 10c
+        # from 04:00 and plant 1 then bought at 26c from 07:00.
+        if self.is_mode_enabled(MODE_MORNING_EXPORT) and not self._opts[OPT_PHASE_PLANNING]:
             if self._check_morning_export_conditions(mean_soc):
                 return MODE_MORNING_EXPORT
 
@@ -1920,65 +1932,108 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
     def _evaluate_plant_plans(self) -> None:
         """Decide this cycle's action for each plant from its own plan and the
         live prices: EXPORT, CHARGE or SELF, with a per-plant setpoint. Runs
-        every cycle (shadow) so both plants' decisions are visible."""
-        self._plant_decisions = [_idle_decision(), _idle_decision()]
+        every cycle (shadow) so both plants' decisions are visible.
+
+        Selling: the slot says EXPORT, live feed-in clears sell_min, and — below
+        a full pack — the lean "spare" plan agrees, so a sale survives a high
+        load / low sun guess. Then the hold: a plant keeps its action for
+        PLANT_HOLD_S unless a hard reason ends it (see `_hard_stop`)."""
+        fresh = [_idle_decision(), _idle_decision()]
         if not self._plant_plans:
+            self._plant_decisions = fresh
+            self._plant_held = [(plan_mod.ACTION_SELF, None)] * 2
             return
         now = dt_util.now()
         live_feed = self._get_state_float(AMBER_FEED_IN_PRICE)
         live_import = self._get_state_float(AMBER_GENERAL_PRICE)
         socs = self._plant_socs()
+        out = []
         for k, pp in enumerate(self._plant_plans):
             slot = pp.plan.slot_at(now)
             cslot = pp.cautious.slot_at(now)
+            sslot = pp.spare.slot_at(now) if pp.spare is not None else cslot
             soc = socs[k]
             params = self._plant_params(k)
             on_grid = self._is_plant_grid_connected(k)
+            floor = params.export_floor_kwh / params.capacity_kwh * 100
+            held, since = self._plant_held[k]
             decision = _idle_decision()
             decision["detail"] = {
                 "slot_action": slot.action if slot else None,
                 "slot_target_soc": slot.soc_end if slot else None,
                 "sell_min": slot.sell_min if slot else None,
                 "cautious_action": cslot.action if cslot else None,
+                "spare_action": sslot.action if sslot else None,
                 "buy_max": cslot.buy_max if cslot else None,
             }
-            if slot is None or soc is None:
-                self._plant_decisions[k] = decision
-                continue
-            if (
-                slot.action == plan_mod.ACTION_EXPORT
-                and on_grid
-                and live_feed is not None
-                and live_feed >= slot.sell_min
-            ):
-                floor = params.export_floor_kwh / params.capacity_kwh * 100
-                draining = slot.soc_end < slot.soc_start
-                if not draining or (
-                    _cautious_agrees(cslot)
-                    and soc > max(floor, slot.soc_end - 1.0)
-                ):
-                    hours = max(1e-6, (slot.end - slot.start).total_seconds() / 3600)
-                    decision["action"] = plan_mod.ACTION_EXPORT
-                    decision["rate_kw"] = self._quantise_rate(
-                        -slot.grid_kwh / hours, params.export_kw,
-                    )
-                    self._plant_decisions[k] = decision
-                    continue
-            if (
-                cslot is not None
-                and cslot.action == plan_mod.ACTION_CHARGE
-                and on_grid
-                and live_import is not None
-                and live_import <= cslot.buy_max
-                and soc < self._opts[OPT_GRID_CHARGE_MAX_SOC]
-            ):
-                hours = max(1e-6, (cslot.end - cslot.start).total_seconds() / 3600)
-                decision["action"] = plan_mod.ACTION_CHARGE
-                decision["rate_kw"] = self._quantise_rate(
-                    max(0.0, cslot.grid_kwh) / hours + PLANNER_RATE_MARGIN_KW,
-                    params.grid_charge_kw,
+            if slot is not None and soc is not None:
+                # Already selling: let the live price wobble a little first.
+                sell_gate = slot.sell_min - (
+                    PLANT_SELL_HYSTERESIS if held == plan_mod.ACTION_EXPORT else 0.0
                 )
-            self._plant_decisions[k] = decision
+                if (
+                    slot.action == plan_mod.ACTION_EXPORT
+                    and on_grid
+                    and live_feed is not None
+                    and live_feed >= sell_gate
+                ):
+                    draining = slot.soc_end < slot.soc_start
+                    spare_ok = soc >= PLANT_FULL_SOC or _cautious_agrees(sslot)
+                    if spare_ok and (
+                        not draining or soc > max(floor, slot.soc_end - 1.0)
+                    ):
+                        hours = max(1e-6, (slot.end - slot.start).total_seconds() / 3600)
+                        decision["action"] = plan_mod.ACTION_EXPORT
+                        decision["rate_kw"] = self._quantise_rate(
+                            -slot.grid_kwh / hours, params.export_kw,
+                        )
+                if (
+                    decision["action"] == plan_mod.ACTION_SELF
+                    and cslot is not None
+                    and cslot.action == plan_mod.ACTION_CHARGE
+                    and on_grid
+                    and live_import is not None
+                    and live_import <= cslot.buy_max
+                    and soc < self._opts[OPT_GRID_CHARGE_MAX_SOC]
+                ):
+                    hours = max(1e-6, (cslot.end - cslot.start).total_seconds() / 3600)
+                    decision["action"] = plan_mod.ACTION_CHARGE
+                    decision["rate_kw"] = self._quantise_rate(
+                        max(0.0, cslot.grid_kwh) / hours + PLANNER_RATE_MARGIN_KW,
+                        params.grid_charge_kw,
+                    )
+
+            # The hold: within PLANT_HOLD_S of the last change, keep doing what
+            # we were doing unless a hard reason says stop.
+            prev = self._plant_decisions[k] if k < len(self._plant_decisions) else None
+            young = since is not None and (now - since).total_seconds() < PLANT_HOLD_S
+            if decision["action"] != held and young and not self._hard_stop(
+                held, k, soc, floor, live_feed, on_grid,
+            ):
+                kept = _idle_decision()
+                kept["action"] = held
+                if held != plan_mod.ACTION_SELF and prev and prev["action"] == held:
+                    kept["rate_kw"] = prev["rate_kw"]
+                kept["detail"] = {**decision["detail"], "held_until": (
+                    since + timedelta(seconds=PLANT_HOLD_S)).isoformat()}
+                if held == plan_mod.ACTION_SELF or kept["rate_kw"] > 0:
+                    decision = kept
+            if decision["action"] != held:
+                self._plant_held[k] = (decision["action"], now)
+            out.append(decision)
+        self._plant_decisions = out
+
+    def _hard_stop(self, held: str, k: int, soc, floor: float,
+                   live_feed, on_grid: bool) -> bool:
+        """Reasons that end a held action at once. A held SELF only gives way
+        to a real price spike — a 15-min wait is fine at 12c, not at $3."""
+        if held == plan_mod.ACTION_SELF:
+            return live_feed is not None and live_feed >= PLANT_SPIKE_PRICE
+        if not on_grid or soc is None:
+            return True
+        if held == plan_mod.ACTION_EXPORT:
+            return live_feed is None or live_feed < PLANT_SELL_STOP_PRICE or soc <= floor
+        return soc >= self._opts[OPT_GRID_CHARGE_MAX_SOC]
 
     @staticmethod
     def _quantise_rate(rate_kw: float, cap_kw: float) -> float:
@@ -2112,18 +2167,21 @@ class SentinelCoordinator(DataUpdateCoordinator[dict]):
             socs = self._plant_socs()
             for k, pp in enumerate(plans):
                 plan, cautious = pp.plan, pp.cautious
+                spare = pp.spare or cautious
                 decision = self._plant_decisions[k]
                 rows = [
                     {
                         "t": dt_util.as_local(s.start).isoformat(timespec="minutes"),
-                        "a": s.action, "ca": c.action, "soc": s.soc_end,
+                        "a": s.action, "ca": c.action, "sa": x.action,
+                        "soc": s.soc_end,
                         "self": s.soc_self, "grid": s.grid_kwh, "imp": s.imp,
                         "exp": s.exp, "sell": s.sell_min, "pv": s.pv_kwh,
                         "load": s.load_kwh,
                     }
-                    for s, c in zip(
+                    for s, c, x in zip(
                         plan.slots[:PLANNER_PLAN_ATTR_SLOTS],
                         cautious.slots[:PLANNER_PLAN_ATTR_SLOTS],
+                        spare.slots[:PLANNER_PLAN_ATTR_SLOTS],
                     )
                 ]
                 out[k] = {

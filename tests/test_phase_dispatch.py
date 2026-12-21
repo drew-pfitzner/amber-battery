@@ -232,10 +232,19 @@ def test_rebalance_retired():
     assert all("REBALANCE" not in m for m in co._mode_enabled)
 
 
-def test_battery_export_needs_cautious_plan_to_agree():
-    # Plant 1 drains to sell at the peak. If the cautious plan says SELF for
-    # this slot, the sale is a coin-flip on load/prices: hold the energy.
+def _force(pp_list, which, action):
+    """Make every plant's `which` plan ('cautious' / 'spare') say `action`."""
     import dataclasses
+    for pp in pp_list:
+        plan = getattr(pp, which)
+        orig = plan.slot_at
+        plan.slot_at = (lambda o: lambda t: dataclasses.replace(o(t), action=action))(orig)
+
+
+def test_battery_export_needs_spare_plan_to_agree():
+    # Plant 1 drains to sell at the peak. If the lean "spare" plan (more load,
+    # less sun) says SELF for this slot, the sale only pays on a good guess:
+    # hold the energy. Checked on a fresh decision (no hold in force).
     co, data, calls = _coordinator(92, 30, {
         K.OPT_PHASE_PLANNING: True, "plan_export_enabled": True,
     })
@@ -243,12 +252,90 @@ def test_battery_export_needs_cautious_plan_to_agree():
     assert co._plant_decisions[0]["action"] == P.ACTION_EXPORT
     slot = co._plant_plans[0].plan.slot_at(_Clock.now)
     assert slot.soc_end < slot.soc_start  # a battery (draining) export
-    for pp in co._plant_plans:
-        orig = pp.cautious.slot_at
-        pp.cautious.slot_at = (lambda o: lambda t: dataclasses.replace(
-            o(t), action=P.ACTION_SELF))(orig)
+    _force(co._plant_plans, "spare", P.ACTION_SELF)
+    co._plant_held = [(P.ACTION_SELF, None)] * 2
+    co._plant_decisions = [C._idle_decision(), C._idle_decision()]
     co._evaluate_plant_plans()
     assert co._plant_decisions[0]["action"] != P.ACTION_EXPORT
+    # Pooled path unchanged: still gated on its cautious plan.
     co._plan_cautious.slot_at = lambda t: None
     co._evaluate_plan(61)
     assert not co._plan_export_active
+
+
+def test_full_pack_sells_without_spare_check():
+    co, data, calls = _coordinator(98, 30, {
+        K.OPT_PHASE_PLANNING: True, "plan_export_enabled": True,
+    })
+    asyncio.run(_cycle(co, 64))
+    _force(co._plant_plans, "spare", P.ACTION_SELF)
+    co._plant_held = [(P.ACTION_SELF, None)] * 2
+    co._evaluate_plant_plans()
+    assert co._plant_decisions[0]["action"] == P.ACTION_EXPORT
+
+
+def test_hold_stops_flapping_but_not_hard_stops():
+    co, data, calls = _coordinator(92, 30, {
+        K.OPT_PHASE_PLANNING: True, "plan_export_enabled": True,
+    })
+    t0 = _Clock.now
+    spike = C.PLANT_SPIKE_PRICE
+    C.PLANT_SPIKE_PRICE = 1.0  # the synthetic 40c peak is not a spike here
+    try:
+        asyncio.run(_cycle(co, 61))
+        assert co._plant_decisions[0]["action"] == P.ACTION_EXPORT
+        rate = co._plant_decisions[0]["rate_kw"]
+        # 5 min later the plan wobbles to SELF: keep selling, same rate.
+        _Clock.now = t0 + timedelta(minutes=5)
+        _force(co._plant_plans, "plan", P.ACTION_SELF)
+        co._evaluate_plant_plans()
+        d = co._plant_decisions[0]
+        assert d["action"] == P.ACTION_EXPORT and d["rate_kw"] == rate, d
+        assert "held_until" in d["detail"]
+        # After the hold the wobble is acted on, and SELF is then held too.
+        _Clock.now = t0 + timedelta(minutes=16)
+        co._evaluate_plant_plans()
+        assert co._plant_decisions[0]["action"] == P.ACTION_SELF
+        _force(co._plant_plans, "plan", P.ACTION_EXPORT)
+        _Clock.now = t0 + timedelta(minutes=20)
+        co._evaluate_plant_plans()
+        assert co._plant_decisions[0]["action"] == P.ACTION_SELF  # no re-entry yet
+        _Clock.now = t0 + timedelta(minutes=32)
+        co._evaluate_plant_plans()
+        assert co._plant_decisions[0]["action"] == P.ACTION_EXPORT
+        # A hard stop ends a young hold at once: feed-in goes negative.
+        _Clock.now = t0 + timedelta(minutes=34)
+        co.hass.states.get(K.AMBER_FEED_IN_PRICE).state = "-0.02"
+        co._evaluate_plant_plans()
+        assert co._plant_decisions[0]["action"] == P.ACTION_SELF
+        # A spike breaks a young SELF hold.
+        _Clock.now = t0 + timedelta(minutes=36)
+        co.hass.states.get(K.AMBER_FEED_IN_PRICE).state = "1.50"
+        co._evaluate_plant_plans()
+        assert co._plant_decisions[0]["action"] == P.ACTION_EXPORT
+    finally:
+        _Clock.now = t0
+        C.PLANT_SPIKE_PRICE = spike
+
+
+def test_morning_export_stands_aside_under_phase_planning():
+    co, data, calls = _coordinator(80, 80, {
+        K.OPT_PHASE_PLANNING: True, "morning_export_enabled": True,
+    })
+    co._check_morning_export_conditions = lambda soc: True
+    assert co._evaluate_priority(80, 80, 10, 10, 80) != K.MODE_MORNING_EXPORT
+    co._opts[K.OPT_PHASE_PLANNING] = False
+    assert co._evaluate_priority(80, 80, 10, 10, 80) == K.MODE_MORNING_EXPORT
+
+
+if __name__ == "__main__":
+    failed = 0
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            try:
+                fn()
+                print("ok  ", name)
+            except AssertionError as e:
+                failed += 1
+                print("FAIL", name, repr(e))
+    sys.exit(1 if failed else 0)
