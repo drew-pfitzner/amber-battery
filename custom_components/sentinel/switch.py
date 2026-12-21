@@ -9,7 +9,6 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
     DOMAIN,
-    MODE_REBALANCE,
     MODE_SOLAR_CURTAIL,
     MODE_GRID_CHARGE,
     MODE_OUTAGE_PREP,
@@ -18,6 +17,8 @@ from .const import (
     MODE_PLAN_EXPORT,
     OPT_PLANNER_EVENING_FLOOR,
     DEFAULT_PLANNER_EVENING_FLOOR,
+    OPT_PHASE_PLANNING,
+    DEFAULT_PHASE_PLANNING,
 )
 
 
@@ -37,12 +38,6 @@ class SentinelOptionSwitchDescription(SwitchEntityDescription):
 
 
 SWITCH_DESCRIPTIONS = [
-    SentinelSwitchDescription(
-        key="rebalance_enabled",
-        name="Enable Rebalancing",
-        icon="mdi:scale-balance",
-        mode_key=MODE_REBALANCE,
-    ),
     SentinelSwitchDescription(
         key="solar_curtail_enabled",
         name="Enable Solar Curtail",
@@ -93,6 +88,15 @@ OPTION_SWITCH_DESCRIPTIONS: list[SentinelOptionSwitchDescription] = [
         icon="mdi:weather-sunset-down",
         option_key=OPT_PLANNER_EVENING_FLOOR,
         option_default=DEFAULT_PLANNER_EVENING_FLOOR,
+    ),
+    # Per-phase planning: Planner Charging / Export act per plant, each on its
+    # own plan (Plant 1 Plan / Plant 2 Plan). Off = the pooled Plan Action.
+    SentinelOptionSwitchDescription(
+        key="phase_planning",
+        name="Per-phase planning",
+        icon="mdi:sine-wave",
+        option_key=OPT_PHASE_PLANNING,
+        option_default=DEFAULT_PHASE_PLANNING,
     ),
 ]
 

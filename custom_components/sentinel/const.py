@@ -15,7 +15,6 @@ MODE_FAILSAFE = "FAILSAFE"
 MODE_SPIKE_MISSION = "SPIKE_MISSION"
 MODE_OUTAGE_PREP = "OUTAGE_PREP"
 MODE_GRID_CHARGE = "GRID_CHARGE"
-MODE_REBALANCE = "REBALANCE"
 MODE_MORNING_EXPORT = "MORNING_EXPORT"
 MODE_PLAN_CHARGE = "PLAN_CHARGE"
 MODE_PLAN_EXPORT = "PLAN_EXPORT"
@@ -87,6 +86,9 @@ OPT_MORNING_EXPORT_TAKEOVER_HOUR = "morning_export_takeover_hour"
 OPT_PLANNER_WEAR_COST = "planner_wear_cost"
 OPT_PLANNER_EXPORT_KW = "planner_export_kw"
 OPT_PLANNER_EVENING_FLOOR = "planner_evening_floor"
+# Per-phase planning: each plant charges / exports on its own plan (no net
+# metering — each plant + phase is its own system). Off = pooled plan.
+OPT_PHASE_PLANNING = "phase_planning"
 
 # Options keys — outage prep
 OPT_OUTAGE_DATE = "outage_date"               # ISO date string (YYYY-MM-DD) or ""
@@ -284,6 +286,7 @@ AMBER_FORECAST_CACHE_S = 300
 DEFAULT_PLANNER_WEAR_COST = 0.03     # $ per kWh taken out of the pack
 DEFAULT_PLANNER_EXPORT_KW = 14.0     # export ceiling, both plants (~7 kW each)
 DEFAULT_PLANNER_EVENING_FLOOR = True  # hard evening cover on until trusted
+DEFAULT_PHASE_PLANNING = False       # shadow until switched on
 PLANNER_EFFICIENCY = 0.95            # each way (~90 % round trip)
 PLANNER_BATT_CHARGE_KW = 20.0        # most the packs take (~10 kW each)
 PLANNER_BATT_DISCHARGE_KW = 24.0     # 12 kW inverter each
@@ -292,3 +295,27 @@ PLANNER_FLOOR_FROM_HOUR = 12         # evening floor applies from here to 22:00
 PLANNER_RATE_MARGIN_KW = 0.5         # added to the planned import while charging
 PLANNER_MIN_RATE_KW = 1.0            # smallest charge / export setpoint used
 PLANNER_PLAN_ATTR_SLOTS = 48         # half-hours of plan shown on the sensor
+
+# Per-phase planner (PHASE_PLANNER.md). Each plant + phase is its own system
+# (no net metering): own pack, load, solar share and limits; shared prices.
+# The DNSP/installer export ceiling per plant is ~7 kW (not visible in HA);
+# a plant exporting at least this much with a full pack is treated as
+# curtailing its solar, so that half-hour is not used to learn the PV share.
+PLANT_EXPORT_CEILING_KW = 6.8
+# Per-plant state resolution, % of one 24.5 kWh pack: 1 % = 0.245 kWh, the
+# same kWh step as the pooled planner's 0.5 % of 49 kWh, at half the states.
+PLANT_STEP_PCT = 1.0
+# Selling and holding (2026-12-21). A plant below PLANT_FULL_SOC only sells
+# (battery or solar it could store) when its lean "spare" plan also says EXPORT
+# (planner.SPARE_* factors). Once a plant changes action it holds that action
+# PLANT_HOLD_S unless a hard reason ends it (off grid, feed-in below
+# PLANT_SELL_STOP_PRICE, pack at its floor, charge at max) — the plan
+# re-solves every 5 min on live load, so without this it flipped 60-100 times
+# a day. Staying in EXPORT allows the live feed-in to dip PLANT_SELL_HYSTERESIS
+# below the slot's sell_min before it stops.
+PLANT_FULL_SOC = 97.0
+PLANT_HOLD_S = 900
+PLANT_SELL_HYSTERESIS = 0.02
+PLANT_SELL_STOP_PRICE = 0.01
+PLANT_SPIKE_PRICE = 0.30            # a held SELF gives way at once to feed-in this high
+GRID_CONNECTION_BY_PLANT = (GRID_CONNECTION_1, GRID_CONNECTION_2)

@@ -5,4 +5,5 @@ backfill_learning:
     targets self-tune immediately instead of waiting ~14 days of live
     accumulation. Integrates the recorded Sigen consumed-power history into the
     morning/daytime/evening windows and overwrites the trailing history with the
-    complete days found. Safe to run repeatedly.
+    complete days found. Also rebuilds the per-plant load and PV-share
+    profiles used by the per-phase planner. Safe to run repeatedly.

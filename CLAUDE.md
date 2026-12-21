@@ -9,9 +9,14 @@
 
 ## Net Metering
 
-Both phases feed one meter — meter sees **net** of both phases. During rebalancing (Battery A exports, Battery B imports at equal rates), meter net ≈ 0, so no Amber charge. Only cost is round-trip efficiency loss.
-
-**Verification pending:** Contact Metering Coordinator (from Amber bill, not Essential directly) to confirm net metering across phases.
+**Billed together, charged separately — NOT net metered** (Drew, 2026-12-21;
+use this wording). One meter and one bill for the whole house, but each phase is
+charged on its own: a kWh bought on one phase is never offset by a kWh sold on
+the other. So moving energy between packs costs a buy at import price plus a
+sale at feed-in (rebalancing ran $0.30–2.20/day, 10–14 Dec), and each plant +
+phase is planned as its own system. See `PHASE_PLANNER.md`. One phase will often
+use more than the other (house load on phase 1; the silo fans can swing it) —
+Drew won't move circuits, so each phase is optimised as it stands.
 
 ## Home Assistant Integration
 
@@ -58,7 +63,7 @@ mode whose trigger is true wins and is the only one to write controls that cycle
 | 3 | **GRID_CHARGE** | Two-peak charger: detects the next **price-peak onset** from the Amber forecast and charges to a **learned** seasonal target (evening) / adaptive overnight cap (morning) in the cheapest window before it; forces if time-pressed |
 | 3½ | **PLAN_EXPORT** | Planner selling: predicted plan says EXPORT now and live feed-in ≥ its `sell_min`; battery exports stop at the floor (min reserve / evening floor) |
 | 4 | **MORNING_EXPORT** | Morning window + Amber feed-in ≥ min price + SOC above the learned sell-down floor → Command Discharging (PV First), export capped at the configured rate |
-| 5 | **REBALANCE** | SOC diff > threshold → discharge higher, charge lower at matched rate |
+| — | ~~REBALANCE~~ | Retired 2026-12-17 (no net metering: moving energy between packs buys at import and sells at feed-in). With `Per-phase planning` on, PLAN_CHARGE / PLAN_EXPORT drive each plant on its own plan |
 | 6 | **SOLAR_CURTAIL** | Amber feed-in price < threshold (default $0.01) + solar producing → export limit 0 kW |
 | 7 | **SELF_CONSUMPTION** | Always valid → Maximum Self Consumption |
 
@@ -119,11 +124,8 @@ mode whose trigger is true wins and is the only one to write controls that cycle
   GRID_CHARGE/OUTAGE_PREP is active *or still holding a latch* — between top-ups
   the hold reads inactive, and without that guard it would sell off the charge
   bought for the morning peak. See `CONTROL_LOGIC.md §4b`.
-- Rebalance uses hysteresis: start threshold (default **10%**) vs stop (3%); PV
-  First modes for both legs; requires grid connection on both plants; suppressed
-  while GRID_CHARGE/OUTAGE_PREP active
 - Solar curtail sets export limit to 0 kW when Amber feed-in price < threshold
-- Daily energy sensors use signed `grid_active_power` (net across both phases), NOT per-plant `grid_import_power`/`grid_export_power` which double-count during rebalancing
+- Daily energy sensors use signed `grid_active_power` **per phase**: import = Σ max(0, gap), export = Σ max(0, −gap). Never net the phases — there is no net metering (changed 2026-12-17)
 - Battery sensors use `battery_power` from both plants (already in kW); Sigen sign convention is positive = charging, negative = discharging — coordinator negates so `net_battery_power` follows positive = discharging
 - **NEVER touch** `switch.sigen_plant_plant_power` or `switch.sigen_plant_2_plant_power` — these control whether plants output power at all
 
@@ -164,6 +166,41 @@ read-only `sensor.…learned_{morning,daytime,evening}_load` and `…learning_da
 - **Sigen PV:** `sensor.sigen_plant_pv_power`, `sensor.sigen_plant_2_pv_power` (hardcoded, not configurable)
 
 ## Build Status
+
+### Per-phase planner — 2026-12-17 (IN PROGRESS, branch `feature/phase-planner`)
+Plan + status: `PHASE_PLANNER.md`. Each plant planned as its own system.
+- [x] Step 1: per-plant load + PV-share learning (`profiles.py`, `PlantLearner`).
+- [x] Step 2: per-plant solves in shadow (`plan_plants`, `Plant 1/2 Plan` sensors).
+- [x] Step 3: per-plant dispatch behind `Per-phase planning` (off); REBALANCE
+  and the SOC-equalising export split retired; daily energy per-phase sums.
+- [x] Step 4: deployed in shadow 2026-12-17 21:19 (live verified == 4235f85
+  first; backup in session scratchpad `live_backup_2026-12-17`). Backfill: 9 days
+  per plant. `Per-phase planning` OFF. Stale entities to delete in HA: Enable
+  Rebalancing, Rebalancing Active, Rebalance Start/Stop/Transfer numbers.
+- [x] **2026-12-18 15:18: `Per-phase planning` ON** (Drew's OK). Same deploy added
+  the **cautious gate**: a *battery* (draining) export also needs the cautious
+  plan to say EXPORT, pooled and per-plant (`_cautious_agrees`). Why: 17→18 Dec
+  it sold ~8 kWh at 17c and bought ~11 kWh back overnight at 22–31c; a load miss
+  costs ~2× what a right call earns, and overnight load per plant swings −50…+118%.
+  Live files verified == f4ae688 first; backup in session scratchpad
+  `live_backup_2026-12-18`.
+- [ ] Watch first nights: plant 1 should hold its charge in the evening; check
+  overnight imports per phase. Next idea: Solcast reads ~8% high (learn a factor).
+- [x] **2026-12-21 review → selling fixes (DEPLOYED 2026-12-21 14:23, f864c68).** 11–21 Dec,
+  Sentinel netted +$35.40 vs ~+$37.60 for plain self-consumption (my sim):
+  no better. Leaks: plant 1 sold at 8–12c (midday solar it could have stored,
+  and battery at night) yet never reached full, then bought back at 20–30c;
+  60–100 mode changes/day (plan re-solves every 5 min on live load);
+  MORNING_EXPORT (pooled, min price 1c) sold both packs at 10c from 04:00 on
+  21 Dec. Changes: (1) **spare plan** — a third per-plant solve on a lean day
+  (load ×1.25, PV ×0.85, low-band feed-in); below 97% SOC any sale, solar or
+  battery, needs it to say EXPORT too; (2) **hold** — each plant keeps its
+  action 15 min (`PLANT_HOLD_S`) unless off grid / feed-in < 1c / at floor /
+  charge at max; a held SELF gives way only to feed-in ≥ 30c; staying in
+  EXPORT allows a 2c price dip; (3) MORNING_EXPORT stands aside while
+  Per-phase planning is on. Plan slots carry `sa` (spare action). Tests:
+  `test_phase_dispatch.py` (+4); rolling replay `tests/replay_rolling.py`
+  (imperfect forecasts: 7-day profiles, real prices; ~2 min/day).
 
 ### Forecast planner — 2026-12-14 (DEPLOYED in shadow, branch `feature/planner`)
 Design + rollout: `PLANNER.md`. Plans charge / self / export per half-hour over the

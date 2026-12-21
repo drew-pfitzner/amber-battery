@@ -68,8 +68,12 @@ async def async_setup_entry(
             coordinator, "learning_days", "Learning Days", "mdi:calendar-check", None,
         ),
         SentinelPeakTimeSensor(coordinator, "next_morning_peak", "Next Morning Peak"),
+        SentinelPlantProfileSensor(coordinator),
         SentinelPlanActionSensor(coordinator),
         SentinelPlanGainSensor(coordinator),
+        SentinelPlantPlanSensor(coordinator, 0),
+        SentinelPlantPlanSensor(coordinator, 1),
+        SentinelPhasePlanGainSensor(coordinator),
         SentinelPeakTimeSensor(coordinator, "next_evening_peak", "Next Evening Peak"),
     ]
 
@@ -426,3 +430,83 @@ class SentinelPlanGainSensor(CoordinatorEntity, SensorEntity):
     @property
     def native_value(self):
         return (self.coordinator.data or {}).get("plan_gain")
+
+
+class SentinelPlantPlanSensor(CoordinatorEntity, SensorEntity):
+    """One plant's own plan from the per-phase planner (CHARGE / EXPORT /
+    SELF right now). Computed every cycle; it only drives that plant when
+    `Per-phase planning` is on. Same `slots` rows as Plan Action."""
+
+    _unrecorded_attributes = frozenset({"slots"})
+
+    def __init__(self, coordinator, k: int):
+        super().__init__(coordinator)
+        self._k = k
+        self._attr_unique_id = f"{DOMAIN}_plant_{k + 1}_plan"
+        self._attr_name = f"Plant {k + 1} Plan"
+        self._attr_icon = "mdi:chart-timeline-variant"
+        self._attr_device_info = coordinator.device_info
+
+    def _plan(self) -> dict | None:
+        plans = (self.coordinator.data or {}).get("plant_plans") or [None, None]
+        return plans[self._k]
+
+    @property
+    def native_value(self):
+        plan = self._plan()
+        if plan is None:
+            return (self.coordinator.data or {}).get("plant_plan_status")
+        return plan["action"]
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        data = self.coordinator.data or {}
+        plan = self._plan() or {}
+        return {
+            "status": data.get("plant_plan_status"),
+            "gain": plan.get("gain"),
+            **(plan.get("detail") or {}),
+            "slots": plan.get("slots") or [],
+        }
+
+
+class SentinelPhasePlanGainSensor(CoordinatorEntity, SensorEntity):
+    """$ both per-plant plans together expect over plain self-consumption
+    (compare with Plan Expected Gain, the pooled plan)."""
+
+    _attr_state_class = SensorStateClass.MEASUREMENT
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{DOMAIN}_phase_plan_gain"
+        self._attr_name = "Per-phase Plan Expected Gain"
+        self._attr_icon = "mdi:cash-multiple"
+        self._attr_native_unit_of_measurement = "$"
+        self._attr_device_info = coordinator.device_info
+
+    @property
+    def native_value(self):
+        return (self.coordinator.data or {}).get("phase_plan_gain")
+
+
+class SentinelPlantProfileSensor(CoordinatorEntity, SensorEntity):
+    """Days in the per-plant learned profiles. Attributes carry each plant's
+    half-hour load (kWh, 48 values from 00:00 local) and plant 1's share of
+    site solar per half-hour (plant 2's is 1 − it), so drift can be checked."""
+
+    _unrecorded_attributes = frozenset({"load_1", "load_2", "pv_share_1"})
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{DOMAIN}_plant_profile_days"
+        self._attr_name = "Plant Profile Days"
+        self._attr_icon = "mdi:chart-bell-curve"
+        self._attr_device_info = coordinator.device_info
+
+    @property
+    def native_value(self):
+        return (self.coordinator.data or {}).get("plant_profile_days")
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        return (self.coordinator.data or {}).get("plant_profiles") or {}

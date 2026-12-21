@@ -41,3 +41,6 @@ ehthumbs.db
 
 # Claude Code personal settings (machine-specific)
 .claude/settings.local.json
+
+# Real household energy data used by the replay tests (not for a public repo)
+tests/fixtures/

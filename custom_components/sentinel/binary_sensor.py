@@ -21,7 +21,6 @@ async def async_setup_entry(
 
     sensors = [
         SentinelFailsafeActiveSensor(coordinator),
-        SentinelRebalancingActiveSensor(coordinator),
         SentinelSolarCurtailActiveSensor(coordinator),
         SentinelGridChargingActiveSensor(coordinator),
         SentinelOutagePrepActiveSensor(coordinator),
@@ -54,23 +53,6 @@ class SentinelFailsafeActiveSensor(CoordinatorEntity, BinarySensorEntity):
     def is_on(self) -> bool | None:
         """Return True if failsafe is active."""
         return self.coordinator.data.get("failsafe_active", False)
-
-
-class SentinelRebalancingActiveSensor(CoordinatorEntity, BinarySensorEntity):
-    """Binary sensor showing if rebalancing is active."""
-
-    def __init__(self, coordinator):
-        """Initialize the sensor."""
-        super().__init__(coordinator)
-        self._attr_unique_id = f"{DOMAIN}_rebalancing_active"
-        self._attr_name = "Rebalancing Active"
-        self._attr_device_class = BinarySensorDeviceClass.RUNNING
-        self._attr_device_info = coordinator.device_info
-
-    @property
-    def is_on(self) -> bool | None:
-        """Return True if rebalancing is active."""
-        return self.coordinator.data.get("rebalancing_active", False)
 
 
 class SentinelSolarCurtailActiveSensor(CoordinatorEntity, BinarySensorEntity):

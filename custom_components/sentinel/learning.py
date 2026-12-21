@@ -23,6 +23,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
+from . import profiles as prof
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -343,3 +344,198 @@ class LoadLearner:
     def profile_days(self) -> int:
         """Days in the half-hour profile history."""
         return len(self._slot_history)
+
+
+class PlantLearner:
+    """Per-plant half-hour load and PV-share learner for the per-phase planner.
+
+    The learning itself lives in `profiles.py` (pure, tested offline); this
+    class feeds it one reading of both plants per coordinator cycle, rolls
+    finished days into the recency-weighted history, persists everything in a
+    Store (`sentinel_plants_<entry_id>`) and backfills from the recorder.
+    """
+
+    def __init__(self, hass: HomeAssistant, entry_id: str) -> None:
+        self._store = Store(hass, STORAGE_VERSION, f"{DOMAIN}_plants_{entry_id}")
+        self._loaded = False
+        self._records: list[dict] = []
+        self._days: dict[str, prof.DayAccumulator] = {}
+        self._last: tuple[datetime, prof.Sample] | None = None
+        self._last_save_ts: datetime | None = None
+        self._cache: dict | None = None
+
+    async def async_load(self) -> None:
+        if self._loaded:
+            return
+        data = await self._store.async_load()
+        if data:
+            self._records = [
+                r for r in data.get("records", [])
+                if len(r.get("share", [])) == prof.SLOTS_PER_DAY
+            ][-prof.MAX_DAYS:]
+            for day, acc in (data.get("partial") or {}).items():
+                try:
+                    self._days[day] = prof.DayAccumulator(
+                        day=day, load=acc["load"], pv=acc["pv"],
+                        seen=acc["seen"], limited=acc["limited"],
+                    )
+                except (KeyError, TypeError):
+                    continue
+        self._loaded = True
+
+    async def _async_save(self) -> None:
+        await self._store.async_save({
+            "records": self._records,
+            "partial": {
+                day: {
+                    "load": [[round(v, 4) for v in p] for p in acc.load],
+                    "pv": [[round(v, 4) for v in p] for p in acc.pv],
+                    "seen": [round(v, 1) for v in acc.seen],
+                    "limited": acc.limited,
+                }
+                for day, acc in self._days.items()
+            },
+        })
+
+    async def async_record(self, now: datetime, sample: prof.Sample) -> None:
+        """Hold the previous reading up to `now`, then roll any finished day."""
+        if not self._loaded:
+            return
+        tz = now.tzinfo
+        if self._last is not None:
+            prev_t, prev_s = self._last
+            if 0 < (now - prev_t).total_seconds() <= prof.MAX_GAP_SECONDS:
+                prof._hold(self._days, prev_t, now, prev_s, tz)
+        self._last = (now, sample)
+
+        today = now.date().isoformat()
+        finished = [d for d in self._days if d < today]
+        for day in sorted(finished):
+            rec = self._days.pop(day).finish()
+            self._records = prof.add_record(self._records, rec)
+            self._cache = None
+            _LOGGER.debug(
+                "PlantLearner rollover %s (%s)", day,
+                "recorded" if rec else "skipped, too little observed",
+            )
+        if (
+            finished
+            or self._last_save_ts is None
+            or (now - self._last_save_ts).total_seconds() >= SAVE_INTERVAL_SECONDS
+        ):
+            await self._async_save()
+            self._last_save_ts = now
+
+    async def async_backfill(
+        self,
+        hass: HomeAssistant,
+        entities: dict[str, str],
+        now: datetime,
+        *,
+        full_limit_kw: float,
+        ceiling_kw: float,
+    ) -> int:
+        """Rebuild the day records from recorder history.
+
+        `entities` maps role → entity_id for: load_1, load_2, pv_1, pv_2,
+        soc_1, soc_2, limit_1, limit_2, export_1, export_2. Every state change
+        updates the held value of its role; the readings are then integrated
+        exactly as live. Returns the number of complete days written.
+        """
+        from homeassistant.components.recorder import get_instance
+        from homeassistant.components.recorder.history import (
+            state_changes_during_period,
+        )
+
+        await self.async_load()
+        start = dt_util.as_utc(now) - timedelta(days=prof.MAX_DAYS + 1)
+        end = dt_util.as_utc(now)
+        recorder = get_instance(hass)
+        series: dict[str, list] = {}
+        scales: dict[str, float] = {}
+        for role, entity_id in entities.items():
+            cur = hass.states.get(entity_id)
+            unit = cur.attributes.get("unit_of_measurement") if cur else None
+            scales[role] = 0.001 if unit == "W" else 1.0
+            hist = await recorder.async_add_executor_job(
+                state_changes_during_period, hass, start, end, entity_id,
+            )
+            series[role] = [
+                (st.last_changed, st.state) for st in hist.get(entity_id, [])
+            ]
+        tz = dt_util.as_local(now).tzinfo
+
+        def _work() -> list[dict]:
+            stream = sorted(
+                (t, role, value)
+                for role, rows in series.items()
+                for t, value in rows
+            )
+            held: dict[str, float | None] = {}
+            events = []
+            for t, role, value in stream:
+                try:
+                    held[role] = float(value) * scales[role]
+                except (TypeError, ValueError):
+                    held[role] = None
+                events.append((t, _sample_from(held, full_limit_kw, ceiling_kw)))
+            return prof.integrate(events, tz)
+
+        records = await hass.async_add_executor_job(_work)
+        today = dt_util.as_local(now).date().isoformat()
+        records = [r for r in records if r["day"] < today][-prof.MAX_DAYS:]
+        if not records:
+            _LOGGER.warning("PlantLearner backfill found no complete days")
+            return 0
+        self._records = records
+        self._days = {d: a for d, a in self._days.items() if d >= today}
+        self._cache = None
+        await self._async_save()
+        _LOGGER.info("PlantLearner backfill wrote %d days", len(records))
+        return len(records)
+
+    # --------------------------------------------------------- read side ----
+
+    def profiles(self) -> dict | None:
+        """{'load': [plant1 48, plant2 48], 'share': 48 (plant 1's share)}, or
+        None before any day is learned."""
+        if not self._records:
+            return None
+        if self._cache is None:
+            self._cache = {
+                "load": [
+                    prof.load_profile(self._records, 0),
+                    prof.load_profile(self._records, 1),
+                ],
+                "share": prof.share_profile(self._records),
+            }
+        return self._cache
+
+    @property
+    def days(self) -> int:
+        return len(self._records)
+
+
+def _sample_from(
+    held: dict[str, float | None], full_limit_kw: float, ceiling_kw: float,
+) -> prof.Sample:
+    """A two-plant reading from the latest value of each role."""
+    limited = any(
+        prof.is_limited(
+            held.get(f"soc_{p}"), held.get(f"limit_{p}"), held.get(f"export_{p}"),
+            full_limit_kw=full_limit_kw, ceiling_kw=ceiling_kw,
+        )
+        for p in (1, 2)
+    )
+    return prof.Sample(
+        load=(held.get("load_1"), held.get("load_2")),
+        pv=(held.get("pv_1"), held.get("pv_2")),
+        limited=limited,
+    )
+
+
+def sample_from_values(
+    held: dict[str, float | None], full_limit_kw: float, ceiling_kw: float,
+) -> prof.Sample:
+    """Public wrapper used by the coordinator for the live reading."""
+    return _sample_from(held, full_limit_kw, ceiling_kw)

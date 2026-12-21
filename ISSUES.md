@@ -1,5 +1,5 @@
 # Sentinel / Sigen — Known Issues & Investigation Log
-_Last updated: 2026-08-09_
+_Last updated: 2026-12-16_
 ## TL;DR
 Plant 1 (`192.168.1.82`) used to repeatedly drop off Home Assistant. Over one long
 session we ruled out the network as the primary cause, fixed a self-inflicted
@@ -62,6 +62,13 @@ dropping Modbus. Full HA restarts (needed to deploy Sentinel `.py` changes) are
 therefore safe again, and the Ethernet migration is no longer needed. History
 below kept for reference.
 
+**Update 2026-12-16 — the dongles now self-recover.** When the Workshop FlexHD's
+radios were restarted (channel change), both Sigens dropped off WiFi and were back
+on `:502` within ~30 s, with no power-cycle; HA readings resumed on their own. Drew
+confirms this is normal now. So after any network blip, **wait a minute before
+power-cycling**. The "does not self-recover" line below is pre-firmware history.
+UniFi AP firmware auto-update (3 am) is deliberately left on.
+
 Before the fix, even with the network conflict fixed and the write-storm gone:
 - `.82` holds WiFi association fine (30+ min), but its **Modbus/comms tips over
   whenever anything beyond a single throttled HA poll connects to it.**
@@ -70,7 +77,7 @@ the instant the app was opened; WiFi stayed associated, only Modbus died). The
 app is a second client the module can’t spare.
 - Restarting HA also drops the .82 battery
 
-- Once wedged it **does not self-recover** — needs a **power-cycle**.
+- Once wedged it **did not self-recover** — needed a **power-cycle**. (No longer true since the firmware fix — see the 2026-12-16 update above.)
 - It was only ever rock-stable (36 min) with **zero** HA traffic (config entry disabled).
 `.79` (identical hardware) handles the same polling + app + cloud fine, so `.82`'s
 module specifically has ~one connection of headroom.
@@ -84,7 +91,7 @@ they are **fully IP-unreachable**, not just Modbus-down.
 | Symptom | Cause | Action |
 |---|---|---|
 | **Both** plants down at once **AND** IP unreachable (`ping` fails, ARP `(incomplete)`, not listed as UniFi clients) | **Shed breaker tripped** (this issue) — power to batteries + AP cut | **Check/reset the shed circuit breaker.** |
-| One (or both) down but the dongle **pings fine**, only `:502` is closed | `.82` comms module wedged / mySigen app / firmware (#3) | Power-cycle the affected gateway(s) |
+| One (or both) down but the dongle **pings fine**, only `:502` is closed | `.82` comms module wedged / mySigen app / firmware (#3) | Wait ~1 min — they rejoin on their own now. Only if `:502` stays closed, power-cycle the affected gateway(s) |
 Sentinel is not involved either way — during any outage it holds its safe
 FAILSAFE path and issues no writes to the unreachable plant(s).
 ### 5. `amberelectric.get_forecasts` renamed its argument — FIXED 2026-08-09
@@ -148,16 +155,17 @@ If GRID_CHARGE only ever charges in one late block, check the error log for
 ---
 ## How to check status quickly
 - **BOTH plants down at the same time? Check reachability BEFORE blaming Modbus/Sentinel.**
-  `ping 192.168.1.82` and `ping 192.168.1.79` (and check UniFi clients on `.64`):
+  `ping 192.168.1.82` and `ping 192.168.1.79` (and check UniFi clients on the router, `.1`):
   - **Both IP-unreachable** (no ping / ARP `(incomplete)` / absent from UniFi clients)
     → **shed circuit breaker tripped** — it powers the batteries *and* their AP. Reset it (#4).
-  - **Ping OK but `:502` closed** → dongle comms wedged; power-cycle the gateway (#3).
+  - **Ping OK but `:502` closed** → give it a minute (they self-recover now); only if it
+    stays closed, power-cycle the gateway (#3).
 - `sensor.sigen_plant_grid_connection_status` / `sensor.sigen_plant_battery_state_of_charge`
   — `.82` health (unknown/unavailable = down).
 - `binary_sensor.failsafe_active` — ON means a plant is unavailable and BOTH are frozen.
 - Error log filter `192.168.1.82`: `Failed to write …` = write-storm (should be gone);
   `Modbus error reading …` / `Failed to connect` = `.82` unreachable for reads.
-- UniFi WiFi association: controller `https://192.168.1.64`, Integration API with
+- UniFi WiFi association: controller `https://192.168.1.1` (Dream Router 7 since 2026-12-15), Integration API with
   `X-API-KEY` (key in `UNIFY.md`), site `88f7af54-98f8-306a-a1c7-c9349722b1f6`,
   endpoint `/proxy/network/integrations/v1/sites/<site>/clients`. A changing
   `connectedAt` = WiFi re-association (flapping); steady = WiFi is fine (problem is

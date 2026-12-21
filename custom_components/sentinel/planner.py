@@ -456,3 +456,90 @@ def baseline_cost(slots: list[Slot], soc_pct: float, p: Params,
             total -= min(-net, p.export_kw * s.hours) * max(0.0, price)
         cur = nxt
     return total - cur * end_value
+
+
+# ------------------------------------------------------------ per plant ----
+
+@dataclass
+class PlantInputs:
+    """One plant + phase as its own system (no net metering): its own pack,
+    SOC, load, share of the site's solar and limits. Prices are shared."""
+
+    soc_pct: float
+    params: Params
+    load_kwh_at: object          # callable(UTC slot start) -> kWh per half-hour
+    pv_kw_at: object             # callable(UTC slot start) -> avg kW or None
+    live_pv_kw: float | None = None
+    live_load_kw: float | None = None
+
+
+@dataclass
+class PlantPlan:
+    plan: Plan                   # predicted feed-in — used for exports
+    cautious: Plan               # low-band feed-in — used for grid buying
+    spare: Plan | None = None    # lean day (more load, less sun) — may we sell?
+
+
+# The "spare" plan asks: if tonight's load runs high and tomorrow's sun runs low,
+# would selling now still pay? A kWh sold that is then bought back costs the
+# import price (20-30c) but earned only the feed-in (5-15c), so a sale must
+# survive a bad guess. Seen 17-21 Dec: plant 1 sold at 8-12c (solar at midday,
+# battery at night) yet never reached full, and bought it back at 20-30c.
+SPARE_LOAD_FACTOR = 1.25         # night load per plant swings -50..+118 %
+SPARE_PV_FACTOR = 0.85           # Solcast reads ~8 % high, plus the share error
+
+
+def lean_slots(slots: list[Slot], load_factor: float = SPARE_LOAD_FACTOR,
+               pv_factor: float = SPARE_PV_FACTOR) -> list[Slot]:
+    """The same slots on a worse day: load scaled up, solar scaled down."""
+    out = []
+    for s in slots:
+        c = Slot(start=s.start, end=s.end, imp=s.imp, exp=s.exp, exp_low=s.exp_low,
+                 descriptor=s.descriptor, pv_kwh=s.pv_kwh * pv_factor,
+                 load_kwh=s.load_kwh * load_factor, floor_kwh=s.floor_kwh)
+        out.append(c)
+    return out
+
+
+def plan_plants(
+    general: list[dict],
+    feed_in: list[dict],
+    now: datetime,
+    plants: list[PlantInputs],
+    *,
+    live_import: float | None = None,
+    live_feed_in: float | None = None,
+    evening_floor: bool = True,
+    tz=None,
+    floor_from_hour: int = 12,
+    evening_start_hour: int = 16,
+    evening_end_hour: int = 22,
+) -> list[PlantPlan]:
+    """A predicted and a cautious plan for each plant, from shared prices.
+
+    Each plant's slots carry only its own load and its own solar, so a plant
+    can never plan on energy that is sitting in the other pack. The evening
+    floor (when on) is that plant's reserve plus *its own* evening load ahead.
+    """
+    out = []
+    for pl in plants:
+        slots = build_slots(
+            general, feed_in, now,
+            pv_kw_at=pl.pv_kw_at, load_kwh_at=pl.load_kwh_at,
+            live_pv_kw=pl.live_pv_kw, live_load_kw=pl.live_load_kw,
+            live_import=live_import, live_feed_in=live_feed_in,
+        )
+        if evening_floor and tz is not None:
+            apply_evening_floor(
+                slots, reserve_kwh=pl.params.export_floor_kwh,
+                load_kwh_at=pl.load_kwh_at, tz=tz,
+                floor_from_hour=floor_from_hour,
+                evening_start_hour=evening_start_hour,
+                evening_end_hour=evening_end_hour,
+            )
+        out.append(PlantPlan(
+            plan=solve(slots, pl.soc_pct, pl.params, now=now),
+            cautious=solve(slots, pl.soc_pct, pl.params, cautious=True, now=now),
+            spare=solve(lean_slots(slots), pl.soc_pct, pl.params, cautious=True, now=now),
+        ))
+    return out
